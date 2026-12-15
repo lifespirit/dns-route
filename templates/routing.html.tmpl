@@ -36,7 +36,7 @@
 {{define "routing.html.tmpl"}}
 {{template "admin_header" .}}
 <div class="card">
-  <div class="section-title-row"><h2>Routing</h2><form method="post" action="/routing/reconcile"><button>Reconcile now</button></form></div>
+  <h2>Routing</h2>
   {{if .ReadOnly}}<p>Configuration source: JSON file (read-only). Remove -policy-config to use SQLite.</p>{{else}}<p>Configuration source: SQLite. Changes are applied asynchronously, without restarting DNS.</p>{{end}}
   <p class="muted">Only managed kernel entries are removed on disable or delete. Matching foreign entries are retained. BGP uses the global peer settings.</p>
   {{if .Retired}}<p class="error-text">{{.Retired}} retired entries awaiting cleanup. Refresh this page to see current state.</p>{{end}}

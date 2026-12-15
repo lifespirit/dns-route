@@ -104,7 +104,8 @@ or delete routes and rules, including the per-route Announce BGP checkbox.
 JSON import appends a validated configuration atomically. Duplicate enabled
 routes or rule priorities reject the whole transaction. Changes are applied
 by the policy worker without restarting DNS; refresh the page for status.
-The Reconcile now button requests an immediate worker pass (coalesced).
+The Reload → Reload routing menu action requests a worker pass (coalesced)
+and returns to the current admin page.
 
 The legacy `-policy-config` flag remains supported as an explicit read-only
 file mode; remove it from ExecStart to switch to SQLite, then import the JSON

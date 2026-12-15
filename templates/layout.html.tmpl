@@ -104,6 +104,7 @@ button { padding: 7px 11px; cursor: pointer; }
         <div class="reload-menu-panel" aria-label="Reload actions">
           <form method="post" action="/reload"><input type="hidden" name="return" value="{{.Path}}"><button type="submit">Reload config</button></form>
           <form method="post" action="/routes/reload"><input type="hidden" name="return" value="{{.Path}}"><button type="submit">Reload routes</button></form>
+          <form method="post" action="/routing/reconcile"><input type="hidden" name="return" value="{{.Path}}"><button type="submit">Reload routing</button></form>
           <form method="post" action="/record/sources/refresh"><input type="hidden" name="return" value="{{.Path}}"><button type="submit">Reload sources</button></form>
         </div>
       </details>

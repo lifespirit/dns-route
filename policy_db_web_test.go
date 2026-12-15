@@ -194,3 +194,38 @@ func TestPolicyNetNSSQLite(t *testing.T){
 	entries,err=readPolicyEntries(ctx,db)
 	if err!=nil||len(entries)!=0{t.Fatalf("cleanup journal not empty: %v %v",entries,err)}
 }
+
+func TestPolicyReloadInSharedMenu(t *testing.T) {
+	var out strings.Builder
+	data := policyPageData{Title: "Routing", Path: "/routing"}
+	if err := templates.ExecuteTemplate(&out, "routing.html.tmpl", data); err != nil {
+		t.Fatal(err)
+	}
+	html := out.String()
+	action := `action="/routing/reconcile"`
+	headerEnd := strings.Index(html, "</header>")
+	pos := strings.Index(html, action)
+	if pos < 0 || headerEnd < 0 || pos > headerEnd || strings.Count(html, action) != 1 || !strings.Contains(html, ">Reload routing</button>") || strings.Contains(html, "Reconcile now") {
+		t.Fatal("routing reload must appear exactly once in the shared header")
+	}
+
+	a := &App{policyMgr: newPolicyManager(policyConfig{}, policyOps{})}
+	for _, tc := range []struct{ ret, want string }{
+		{"/settings", "/settings"},
+		{"/routing", "/routing"},
+		{"/statistics", "/statistics"},
+		{"https://example.com", "/routing"},
+		{"", "/routing"},
+	} {
+		w := httptest.NewRecorder()
+		a.handlePolicyReconcile(w, policyRequest("/routing/reconcile", url.Values{"return": {tc.ret}}))
+		if w.Code != http.StatusSeeOther || w.Header().Get("Location") != tc.want {
+			t.Fatalf("return %q: status=%d location=%q", tc.ret, w.Code, w.Header().Get("Location"))
+		}
+		select {
+		case <-a.policyMgr.wake:
+		default:
+			t.Fatal("routing reload did not wake the policy manager")
+		}
+	}
+}

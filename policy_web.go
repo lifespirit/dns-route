@@ -156,5 +156,8 @@ func (a *App) handlePolicyImport(w http.ResponseWriter,r *http.Request){
 }
 func (a *App) handlePolicyReconcile(w http.ResponseWriter,r *http.Request){
 	if !a.policyPost(w,r,"/routing/reconcile",true){return}
-	a.policyChanged(w,r)
+	if a.policyMgr != nil {
+		policyWake(a.policyMgr.wake)
+	}
+	redirectAdmin(w,r,"/routing")
 }
