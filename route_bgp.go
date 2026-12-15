@@ -43,7 +43,9 @@ type BGPRouteBackend struct {
 	ipv6               bool
 
 	mu        sync.RWMutex
-	desired   map[netip.Prefix]RouteIntent
+	desired   map[netip.Prefix]RouteIntent // DNS/kernel snapshot only
+	staticDesired map[netip.Prefix]RouteIntent
+	staticTracked map[netip.Prefix]struct{} // includes failed withdrawals for retry
 	announced map[netip.Prefix]struct{}
 }
 
@@ -60,6 +62,8 @@ func NewBGPRouteBackend(speaker BGPSpeaker, requireEstablished, ipv4, ipv6 bool)
 		ipv4:               ipv4,
 		ipv6:               ipv6,
 		desired:            make(map[netip.Prefix]RouteIntent),
+		staticDesired: make(map[netip.Prefix]RouteIntent),
+		staticTracked: make(map[netip.Prefix]struct{}),
 		announced:          make(map[netip.Prefix]struct{}),
 	}, nil
 }
@@ -116,7 +120,7 @@ func (b *BGPRouteBackend) Status() BGPBackendStatus {
 		Established:        established,
 		Ready:              !b.requireEstablished || established,
 		RequireEstablished: b.requireEstablished,
-		DesiredPrefixes:    len(b.desired),
+		DesiredPrefixes:    len(b.combinedDesiredLocked()),
 		AnnouncedPrefixes:  len(b.announced),
 	}
 	b.mu.RUnlock()
@@ -126,9 +130,11 @@ func (b *BGPRouteBackend) Status() BGPBackendStatus {
 func (b *BGPRouteBackend) DesiredSize() int {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return len(b.desired)
+	return len(b.combinedDesiredLocked())
 }
 
+// DesiredRoutes transfers only dynamic ownership to a new speaker. Static
+// policy intent is republished from the policy manager after reconfiguration.
 func (b *BGPRouteBackend) DesiredRoutes() []RouteIntent {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
@@ -216,12 +222,88 @@ func (b *BGPRouteBackend) ReplaceDesired(ctx context.Context, routes []RouteInte
 	return b.Reload(ctx)
 }
 
+// combinedDesiredLocked returns the union of DNS and policy ownership.
+func (b *BGPRouteBackend) combinedDesiredLocked() map[netip.Prefix]RouteIntent {
+	desired := make(map[netip.Prefix]RouteIntent, len(b.desired)+len(b.staticDesired))
+	for prefix, route := range b.desired {
+		desired[prefix] = route
+	}
+	for prefix, route := range b.staticDesired {
+		desired[prefix] = route
+	}
+	return desired
+}
+
+// SetStaticDesired updates only static policy ownership. RouteManager holds
+// backendMu exclusively while invoking this method, serializing it with DNS
+// Ensure, backend reload and speaker replacement. Unchanged paths are not
+// replayed. A failed announce or withdrawal is retried on the next policy pass.
+func (b *BGPRouteBackend) SetStaticDesired(ctx context.Context, routes []RouteIntent) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	desired := make(map[netip.Prefix]RouteIntent, len(routes))
+	for _, route := range routes {
+		route, err := validateRouteIntent(route)
+		if err != nil {
+			return err
+		}
+		if b.familyEnabled(route.Prefix) {
+			desired[route.Prefix] = route
+		}
+	}
+
+	b.mu.Lock()
+	b.staticDesired = desired
+	var add []RouteIntent
+	var withdraw []netip.Prefix
+	for prefix, route := range desired {
+		b.staticTracked[prefix] = struct{}{}
+		if _, ok := b.announced[prefix]; !ok {
+			add = append(add, route)
+		}
+	}
+	for prefix := range b.staticTracked {
+		if _, wanted := desired[prefix]; wanted {
+			continue
+		}
+		if _, dynamic := b.desired[prefix]; dynamic {
+			delete(b.staticTracked, prefix)
+			continue
+		}
+		withdraw = append(withdraw, prefix)
+	}
+	b.mu.Unlock()
+
+	var errs []error
+	// Withdraw unavailable static-only routes even if an unrelated announce fails.
+	for _, prefix := range withdraw {
+		if _, err := b.speaker.Withdraw(ctx, prefix); err != nil {
+			errs = append(errs, fmt.Errorf("withdraw static BGP prefix %s: %w", prefix, err))
+			continue
+		}
+		b.mu.Lock()
+		delete(b.staticTracked, prefix)
+		delete(b.announced, prefix)
+		b.mu.Unlock()
+	}
+	for _, route := range add {
+		if _, err := b.speaker.Announce(ctx, route); err != nil {
+			errs = append(errs, fmt.Errorf("announce static BGP prefix %s: %w", route.Prefix, err))
+			continue
+		}
+		b.markAnnounced(route.Prefix)
+	}
+	return errors.Join(errs...)
+}
+
 func (b *BGPRouteBackend) desiredAndAnnounced() ([]RouteIntent, []netip.Prefix) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 
-	desired := make([]RouteIntent, 0, len(b.desired))
-	for _, route := range b.desired {
+	combined := b.combinedDesiredLocked()
+	desired := make([]RouteIntent, 0, len(combined))
+	for _, route := range combined {
 		desired = append(desired, route)
 	}
 	sort.Slice(desired, func(i, j int) bool {
@@ -230,7 +312,7 @@ func (b *BGPRouteBackend) desiredAndAnnounced() ([]RouteIntent, []netip.Prefix) 
 
 	stale := make([]netip.Prefix, 0)
 	for prefix := range b.announced {
-		if _, wanted := b.desired[prefix]; !wanted {
+		if _, wanted := combined[prefix]; !wanted {
 			stale = append(stale, prefix)
 		}
 	}

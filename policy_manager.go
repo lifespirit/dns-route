@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"strings"
 	"sync"
@@ -34,6 +35,7 @@ type policyStaticRoute struct {
 	Source string `json:"source,omitempty"`
 	Metric int `json:"metric,omitempty"`
 	Scope string `json:"scope,omitempty"`
+	AnnounceBGP bool `json:"announce_bgp,omitempty"`
 }
 
 type policyRule struct {
@@ -238,6 +240,8 @@ type policyManager struct {
 	lastError string
 	metricsMu sync.RWMutex
 	metrics policyMetrics
+	bgpReady []RouteIntent
+	syncBGP func() error
 	routeReady map[int]bool
 	ruleReady map[int]bool
 }
@@ -255,6 +259,13 @@ func (m *policyManager) metricsSnapshot() policyMetrics {
 	m.metricsMu.RLock()
 	defer m.metricsMu.RUnlock()
 	return m.metrics
+}
+
+// bgpRoutes returns only opted-in routes confirmed in the last kernel pass.
+func (m *policyManager) bgpRoutes() []RouteIntent {
+	m.metricsMu.RLock()
+	defer m.metricsMu.RUnlock()
+	return append([]RouteIntent(nil), m.bgpReady...)
 }
 
 func (m *policyManager) ensureRoute(spec policyStaticRoute) (bool, error) {
@@ -308,6 +319,7 @@ func (m *policyManager) reconcileOnce() error {
 	var errs []error
 	stats := m.metricsSnapshot()
 	stats.routesActive, stats.rulesActive = 0, 0
+	var bgpReady []RouteIntent
 	for _, gateway := range []bool{false, true} {
 		for i, spec := range m.cfg.Routes {
 			if (spec.Gateway != "") != gateway { continue }
@@ -318,6 +330,13 @@ func (m *policyManager) reconcileOnce() error {
 				continue
 			}
 			stats.routesActive++
+			if spec.AnnounceBGP {
+				prefix, err := netip.ParsePrefix(spec.Destination)
+				if err == nil {
+					prefix = prefix.Masked()
+					bgpReady = append(bgpReady, RouteIntent{IP: prefix.Addr(), Prefix: prefix, ResolvedBy: PrefixSourceKernel})
+				}
+			}
 			if changed {
 				if m.routeReady[i] { stats.routesRestored++ }
 				log.Printf("POLICY_ROUTE_ENSURED dst=%s table=%d", spec.Destination, spec.Table)
@@ -341,12 +360,16 @@ func (m *policyManager) reconcileOnce() error {
 	}
 	m.metricsMu.Lock()
 	m.metrics = stats
+	m.bgpReady = bgpReady
 	m.metricsMu.Unlock()
 	return errors.Join(errs...)
 }
 
 func (m *policyManager) reconcile() {
 	err := m.reconcileOnce()
+	if m.syncBGP != nil {
+		err = errors.Join(err, m.syncBGP())
+	}
 	message := ""
 	if err != nil { message = err.Error() }
 	if message != m.lastError {

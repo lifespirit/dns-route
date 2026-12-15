@@ -36,7 +36,8 @@ minute as a safety net. Missing interfaces are nonfatal. Check logs for
 POLICY_PENDING, POLICY_ROUTE_ENSURED, POLICY_RULE_ENSURED, POLICY_NETLINK_RETRY.
 
 Route protocol 196 is reserved locally for this manager; its routes are
-excluded from the DNS kernel snapshot/BGP export. Keep the static routing
+excluded from the DNS kernel snapshot. Static BGP export is controlled separately
+by the per-route `announce_bgp` boolean (default false). Keep the static routing
 tables distinct from the DNS-managed route table to avoid prefix collisions.
 Identical pre-existing boot/static routes are adopted; differing foreign routes
 or conflicting rule priorities are reported without replacement. Existing
@@ -75,3 +76,21 @@ The existing `/metrics` endpoint exports `dns_route_static_routes_*` and
 plus `dns_route_policy_reconcile_errors_total`. Initial installations are
 not counted as restorations; active/pending reflect the last reconciliation.
 Policy metrics are present only when the policy configuration is enabled.
+
+## Optional BGP announcement
+
+Add `"announce_bgp": true` to an individual static route to originate its exact
+prefix through the existing embedded BGP speaker. Omitted or false means no
+static BGP announcement. This works in kernel+bgp and bgp-only route modes,
+subject to the configured BGP IPv4/IPv6 family flags and next hops. In kernel-only
+mode the flag has no effect. Even in bgp-only mode the policy manager installs
+the static route in the local kernel first.
+
+The static prefix is desired only after its kernel route was verified or
+installed. If repair fails it is withdrawn (unless DNS independently owns the
+same prefix); after recovery it is announced again. DNS snapshot reloads
+preserve static intent and speaker reconfiguration republishes it. Multiple
+static routes for the same prefix produce one BGP announcement when any
+opted-in route is ready. Turning off the flag and restarting withdraws the
+static intent; it does not delete the kernel route. Be careful when opting in
+default routes or private networks: verify peer export policy and next hops.

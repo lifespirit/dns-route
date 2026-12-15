@@ -113,3 +113,38 @@ func TestPolicyAdoptsMatchingLegacyRoute(t *testing.T) {
 	})
 	if changed,err:=m.ensureRoute(spec);err!=nil || !changed || replaced!=1{t.Fatalf("changed=%v replaced=%d err=%v",changed,replaced,err)}
 }
+
+func TestPolicyBGPOptInAndKernelReadiness(t *testing.T) {
+	cfg, err := decodePolicyConfig(strings.NewReader(`{
+		"routes":[
+			{"destination":"192.0.2.0/24","table":100,"device":"wg0","announce_bgp":true},
+			{"destination":"198.51.100.0/24","table":100,"device":"wg0"},
+			{"destination":"0.0.0.0/0","table":100,"device":"wg0","announce_bgp":false},
+			{"destination":"2001:db8::/32","table":254,"device":"wg1","announce_bgp":true}
+		]
+	}`))
+	if err != nil { t.Fatal(err) }
+	available := false
+	var routes []netlink.Route
+	m := newPolicyManager(cfg, policyOps{
+		linkIndex: func(name string)(int,error) {
+			if name=="wg1" && !available { return 0,errors.New("missing link") }
+			return 5,nil
+		},
+		routes: func(family,table int)([]netlink.Route,error) {
+			var out []netlink.Route
+			for _,r:=range routes { if r.Family==family && r.Table==table { out=append(out,r) } }
+			return out,nil
+		},
+		addRoute:func(r *netlink.Route)error{routes=append(routes,*r);return nil},
+		replaceRoute:func(*netlink.Route)error{t.Fatal("unexpected replacement");return nil},
+	})
+	if err:=m.reconcileOnce();err==nil{t.Fatal("expected missing link")}
+	if got:=m.bgpRoutes();len(got)!=1 || got[0].Prefix.String()!="192.0.2.0/24"{t.Fatalf("unexpected BGP routes: %v",got)}
+	available=true
+	if err:=m.reconcileOnce();err!=nil{t.Fatal(err)}
+	if got:=m.bgpRoutes();len(got)!=2{t.Fatalf("unexpected BGP routes: %v",got)}
+	available=false
+	if err:=m.reconcileOnce();err==nil{t.Fatal("expected missing link")}
+	if got:=m.bgpRoutes();len(got)!=1 || got[0].Prefix.String()!="192.0.2.0/24"{t.Fatalf("unavailable prefix still desired: %v",got)}
+}

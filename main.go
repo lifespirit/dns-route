@@ -612,7 +612,6 @@ func main() {
 		manager := newPolicyManager(policy, linuxPolicyOps())
 		app.policyMgr = manager
 		manager.reconcile()
-		go manager.run(appCtx)
 	}
 	app.syncUpstreamCircuits(cfg)
 	app.routeMgr, err = NewRouteManager(app, 8)
@@ -624,6 +623,14 @@ func main() {
 		log.Printf("initial route backend reload failed: %v", err)
 	}
 	initialRouteCancel()
+	if app.policyMgr != nil {
+		app.policyMgr.syncBGP = func() error {
+			ctx, cancel := context.WithTimeout(appCtx, routeOperationTimeout)
+			defer cancel()
+			return app.routeMgr.syncPolicyBGP(ctx)
+		}
+		go app.policyMgr.run(appCtx)
+	}
 
 	logConfig("CONFIG", cfg)
 	rand.Seed(time.Now().UnixNano())
@@ -1049,11 +1056,37 @@ func (rm *RouteManager) ReloadBackends(ctx context.Context) error {
 	return rm.reloadBackendsLocked(ctx)
 }
 
+func (rm *RouteManager) syncPolicyBGP(ctx context.Context) error {
+	rm.backendMu.Lock()
+	defer rm.backendMu.Unlock()
+	return rm.syncPolicyBGPLocked(ctx)
+}
+
+func (rm *RouteManager) syncPolicyBGPLocked(ctx context.Context) error {
+	if rm.app == nil || rm.app.policyMgr == nil {
+		return nil
+	}
+	backend := rm.backendByName(BGPRouteBackendName)
+	if backend == nil {
+		return nil
+	}
+	policy, ok := backend.(interface {
+		SetStaticDesired(context.Context, []RouteIntent) error
+	})
+	if !ok {
+		return fmt.Errorf("BGP backend does not support static policy intent")
+	}
+	return policy.SetStaticDesired(ctx, rm.app.policyMgr.bgpRoutes())
+}
+
 func (rm *RouteManager) reloadBackendsLocked(ctx context.Context) error {
 	kernel := rm.backendByName(KernelRouteBackendName)
 	bgp := rm.backendByName(BGPRouteBackendName)
 	processed := make(map[string]struct{}, 2)
 	var errs []error
+	if err := rm.syncPolicyBGPLocked(ctx); err != nil {
+		errs = append(errs, err)
+	}
 
 	// Reuse the existing kernel snapshot reload as the source of truth for
 	// kernel+bgp. Startup and the manual route-reload action both execute this
@@ -1123,6 +1156,14 @@ func (rm *RouteManager) ReconfigureBackends(ctx context.Context, cfg *Config) er
 	}
 
 	rm.backends = newBackends
+	if transferredBGP {
+		if err := rm.syncPolicyBGPLocked(ctx); err != nil {
+			rm.backends = oldBackends
+			rm.backendMu.Unlock()
+			_ = closeRouteBackends(newBackends)
+			return err
+		}
+	}
 	if !transferredBGP {
 		if err := rm.reloadBackendsLocked(ctx); err != nil {
 			rm.backends = oldBackends
