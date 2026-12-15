@@ -92,7 +92,7 @@ func (b *KernelRouteBackend) Reload(ctx context.Context) error {
 	}
 	prefixes := make([]netip.Prefix, 0, len(routes))
 	for _, route := range routes {
-		if route.Dst == nil {
+		if route.Dst == nil || route.Protocol == policyRouteProtocol {
 			continue
 		}
 		prefix, parseErr := netip.ParsePrefix(route.Dst.String())

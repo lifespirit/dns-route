@@ -561,6 +561,7 @@ func (a *App) context() context.Context {
 func main() {
 	dbPath := flag.String("db", "/var/lib/dns-route/config.db", "path to sqlite config db")
 	httpAddr := flag.String("http", "127.0.0.1:8080", "admin http listen addr")
+	policyPath := flag.String("policy-config", "", "optional JSON static routes and policy rules file")
 	flag.Parse()
 
 	db, err := sql.Open("sqlite", sqliteDSN(*dbPath))
@@ -602,6 +603,15 @@ func main() {
 			log.Printf("shutdown: %v", err)
 		}
 	}()
+	if *policyPath != "" {
+		policy, err := loadPolicyConfig(*policyPath)
+		if err != nil {
+			log.Fatalf("load policy config: %v", err)
+		}
+		manager := newPolicyManager(policy, linuxPolicyOps())
+		manager.reconcile()
+		go manager.run(appCtx)
+	}
 	app.syncUpstreamCircuits(cfg)
 	app.routeMgr, err = NewRouteManager(app, 8)
 	if err != nil {

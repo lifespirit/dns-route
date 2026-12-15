@@ -1,0 +1,60 @@
+# Static routes and policy routing (experimental)
+
+The optional `-policy-config /etc/dns-route/policy.json` flag enables a separate
+Linux Netlink manager. Without this flag the existing service behavior is
+unchanged. The file is read at process start; restart after editing. This
+initial implementation uses a JSON file rather than the SQLite/admin UI.
+
+Example (illustrative addresses, use your real topology and rule priorities):
+
+```json
+{
+  "routes": [
+    {"destination":"192.0.2.0/24","table":100,"device":"wg0","source":"192.0.2.2","scope":"link"},
+    {"destination":"0.0.0.0/0","table":100,"device":"wg0","gateway":"192.0.2.1","source":"192.0.2.2"},
+    {"destination":"::/0","table":254,"device":"wg0","gateway":"2001:db8::1","source":"2001:db8::2"}
+  ],
+  "rules": [
+    {"family":4,"priority":1000,"table":101},
+    {"family":4,"priority":1100,"mark":768,"table":100},
+    {"family":4,"priority":1200,"source":"198.51.100.0/24","table":100}
+  ]
+}
+```
+
+All routes require explicit interface name, CIDR and table (254 = main).
+Gateway, preferred source, scope (link/global) and metric are optional.
+IPv6 metric defaults to 1024. Rules require IPv4/IPv6 family, unique positive
+priority within each family, and table; source, destination, mark, mask, iif
+and oif are optional. Marks/masks are JSON integers (0x300 = 768, 0x400 = 1024).
+A mark without mask uses all 32 bits.
+
+Direct routes are installed before gateway routes; rules follow. The manager
+subscribes to route, rule, link and address multicast events, coalesces events
+with a two-second cadence, retries pending state and resynchronizes every
+minute as a safety net. Missing interfaces are nonfatal. Check logs for
+POLICY_PENDING, POLICY_ROUTE_ENSURED, POLICY_RULE_ENSURED, POLICY_NETLINK_RETRY.
+
+Route protocol 196 is reserved locally for this manager; its routes are
+excluded from the DNS kernel snapshot/BGP export. Keep the static routing
+tables distinct from the DNS-managed route table to avoid prefix collisions.
+Identical pre-existing boot/static routes are adopted; differing foreign routes
+or conflicting rule priorities are reported without replacement. Existing
+matching rules are reused. Existing duplicate identical rules are not removed.
+The manager does not flush foreign routing state or remove entries on shutdown
+or when removed from the configuration. Delete retired entries manually.
+This avoids disruptive cleanup during migration and service restarts.
+
+Migration: collect `ip -4 rule show`, `ip -6 rule show`, and routes in the
+relevant tables, including actual IPv6 interfaces/metrics. Reuse existing
+priorities, check for duplicates or conflicts and ensure DNS-managed table
+does not overlap. Preserve the existing systemd command arguments and add
+`-policy-config`. Test with local console access, compare before/after state
+and deliberately remove a test route/rule in an isolated namespace. Do not
+disable the previous script until the new manager has been verified; inspect
+its ExecStop first. Other network managers can still cause transient outages
+or persistent contention if they repeatedly delete the same objects.
+
+Run unit tests with `go test ./...` and `go test -race ./...`.
+The mock tests do not require CAP_NET_ADMIN; real kernel/network manager
+integration needs separate validation.
