@@ -58,3 +58,12 @@ or persistent contention if they repeatedly delete the same objects.
 Run unit tests with `go test ./...` and `go test -race ./...`.
 The mock tests do not require CAP_NET_ADMIN; real kernel/network manager
 integration needs separate validation.
+
+To test real Netlink deletion and repair in an isolated Linux network namespace:
+
+```sh
+go test -c -o /tmp/dns-route-policy.test
+sudo unshare --net env DNS_ROUTE_POLICY_NETNS_TEST=1 /tmp/dns-route-policy.test -test.run '^TestPolicyNetNSRestore$' -test.v
+```
+
+This test is skipped by default and is enabled in the feature branch CI.
