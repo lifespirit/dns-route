@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -173,6 +174,8 @@ type policyOps struct {
 	replaceRoute func(*netlink.Route) error
 	rules func(int) ([]netlink.Rule, error)
 	addRule func(*netlink.Rule) error
+	deleteRule func(*netlink.Rule) error
+	deleteRoute func(*netlink.Route) error
 }
 
 func linuxPolicyOps() policyOps {
@@ -189,6 +192,8 @@ func linuxPolicyOps() policyOps {
 		replaceRoute: netlink.RouteReplace,
 		rules: netlink.RuleList,
 		addRule: netlink.RuleAdd,
+		deleteRule: netlink.RuleDel,
+		deleteRoute: netlink.RouteDel,
 	}
 }
 
@@ -242,6 +247,9 @@ type policyManager struct {
 	metrics policyMetrics
 	bgpReady []RouteIntent
 	syncBGP func() error
+	refreshConfig func() (policyConfig, error, error) // config, cleanup error, read error
+	wake chan struct{}
+	status map[string]string
 	routeReady map[int]bool
 	ruleReady map[int]bool
 }
@@ -249,6 +257,7 @@ type policyManager struct {
 func newPolicyManager(cfg policyConfig, ops policyOps) *policyManager {
 	return &policyManager{
 		cfg: cfg, ops: ops,
+		wake: make(chan struct{}, 1),
 		metrics: policyMetrics{routesConfigured: len(cfg.Routes), rulesConfigured: len(cfg.Rules)},
 		routeReady: make(map[int]bool),
 		ruleReady: make(map[int]bool),
@@ -266,6 +275,14 @@ func (m *policyManager) bgpRoutes() []RouteIntent {
 	m.metricsMu.RLock()
 	defer m.metricsMu.RUnlock()
 	return append([]RouteIntent(nil), m.bgpReady...)
+}
+
+func (m *policyManager) statuses() map[string]string {
+	m.metricsMu.RLock()
+	defer m.metricsMu.RUnlock()
+	result := make(map[string]string, len(m.status))
+	for k, v := range m.status { result[k] = v }
+	return result
 }
 
 func (m *policyManager) ensureRoute(spec policyStaticRoute) (bool, error) {
@@ -318,7 +335,9 @@ func (m *policyManager) ensureRule(spec policyRule) (bool, error) {
 func (m *policyManager) reconcileOnce() error {
 	var errs []error
 	stats := m.metricsSnapshot()
+	stats.routesConfigured, stats.rulesConfigured = len(m.cfg.Routes), len(m.cfg.Rules)
 	stats.routesActive, stats.rulesActive = 0, 0
+	status := make(map[string]string)
 	var bgpReady []RouteIntent
 	for _, gateway := range []bool{false, true} {
 		for i, spec := range m.cfg.Routes {
@@ -326,9 +345,11 @@ func (m *policyManager) reconcileOnce() error {
 			changed, err := m.ensureRoute(spec)
 			if err != nil {
 				stats.errors++
+				status[policySpecKey(spec)] = err.Error()
 				errs = append(errs, fmt.Errorf("route %s table %d: %w", spec.Destination, spec.Table, err))
 				continue
 			}
+			status[policySpecKey(spec)] = ""
 			stats.routesActive++
 			if spec.AnnounceBGP {
 				prefix, err := netip.ParsePrefix(spec.Destination)
@@ -348,9 +369,11 @@ func (m *policyManager) reconcileOnce() error {
 		changed, err := m.ensureRule(spec)
 		if err != nil {
 			stats.errors++
+			status[policySpecKey(spec)] = err.Error()
 			errs = append(errs, fmt.Errorf("rule family %d priority %d: %w", spec.Family, spec.Priority, err))
 			continue
 		}
+		status[policySpecKey(spec)] = ""
 		stats.rulesActive++
 		if changed {
 			if m.ruleReady[i] { stats.rulesRestored++ }
@@ -361,12 +384,28 @@ func (m *policyManager) reconcileOnce() error {
 	m.metricsMu.Lock()
 	m.metrics = stats
 	m.bgpReady = bgpReady
+	m.status = status
 	m.metricsMu.Unlock()
 	return errors.Join(errs...)
 }
 
 func (m *policyManager) reconcile() {
-	err := m.reconcileOnce()
+	var cleanupErr error
+	if m.refreshConfig != nil {
+		cfg, cleanup, err := m.refreshConfig()
+		if err != nil {
+			m.lastError = err.Error()
+			log.Printf("POLICY_CONFIG_READ_ERROR: %v", err)
+			return
+		}
+		cleanupErr = cleanup
+		if !reflect.DeepEqual(m.cfg, cfg) {
+			m.cfg = cfg
+			m.routeReady = make(map[int]bool)
+			m.ruleReady = make(map[int]bool)
+		}
+	}
+	err := errors.Join(cleanupErr, m.reconcileOnce())
 	if m.syncBGP != nil {
 		err = errors.Join(err, m.syncBGP())
 	}
@@ -418,8 +457,8 @@ func watchPolicyEvents(ctx context.Context, wake chan<- struct{}) {
 }
 
 func (m *policyManager) run(ctx context.Context) {
-	if len(m.cfg.Routes) == 0 && len(m.cfg.Rules) == 0 { return }
-	wake := make(chan struct{}, 1)
+	if m.refreshConfig == nil && len(m.cfg.Routes) == 0 && len(m.cfg.Rules) == 0 { return }
+	wake := m.wake
 	go watchPolicyEvents(ctx, wake)
 	// Coalesce storms; at most one reconciliation per two seconds.
 	tick := time.NewTicker(2*time.Second)

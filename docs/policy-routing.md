@@ -94,3 +94,25 @@ static routes for the same prefix produce one BGP announcement when any
 opted-in route is ready. Turning off the flag and restarting withdraws the
 static intent; it does not delete the kernel route. Be careful when opting in
 default routes or private networks: verify peer export policy and next hops.
+
+## SQLite and web administration
+
+By default, the Routing tab (`/routing`) uses the existing SQLite database.
+The `policy_entries` table is created automatically. Empty databases do not
+install any policy routes or rules. Use the tab to add, edit, enable, disable
+or delete routes and rules, including the per-route Announce BGP checkbox.
+JSON import appends a validated configuration atomically. Duplicate enabled
+routes or rule priorities reject the whole transaction. Changes are applied
+by the policy worker without restarting DNS; refresh the page for status.
+The Reconcile now button requests an immediate worker pass (coalesced).
+
+The legacy `-policy-config` flag remains supported as an explicit read-only
+file mode; remove it from ExecStart to switch to SQLite, then import the JSON
+in the Routing tab. It is not automatically merged with SQLite entries.
+
+SQLite edits retire superseded objects in a durable cleanup journal. Only
+matching protocol-196 kernel objects are removed; identical foreign rules
+reused during migration are not deleted. Failed cleanup is retried and visible
+as retired entries. Neither mode deletes configured routes on process shutdown.
+Keep the admin listener restricted to trusted administrators; it can change
+host routing, including default routes and BGP advertisements.

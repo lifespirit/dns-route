@@ -303,6 +303,9 @@ type RouteManager struct {
 type App struct {
 	db *sql.DB
 	policyMgr *policyManager
+	policyFile string
+	policyFileConfig policyConfig
+	policyDBMu sync.Mutex
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -604,15 +607,29 @@ func main() {
 			log.Printf("shutdown: %v", err)
 		}
 	}()
+	policy := policyConfig{}
 	if *policyPath != "" {
-		policy, err := loadPolicyConfig(*policyPath)
+		policy, err = loadPolicyConfig(*policyPath)
 		if err != nil {
 			log.Fatalf("load policy config: %v", err)
 		}
-		manager := newPolicyManager(policy, linuxPolicyOps())
-		app.policyMgr = manager
-		manager.reconcile()
+		app.policyFile = *policyPath
+		app.policyFileConfig = policy
+	} else {
+		entries, err := readPolicyEntries(appCtx, db)
+		if err != nil { log.Fatalf("load SQLite routing configuration: %v", err) }
+		policy, err = policyConfigFromEntries(entries)
+		if err != nil { log.Fatalf("validate SQLite routing configuration: %v", err) }
 	}
+	manager := newPolicyManager(policy, linuxPolicyOps())
+	app.policyMgr = manager
+	if app.policyFile == "" {
+		manager.refreshConfig = func() (policyConfig, error, error) {
+			return refreshPolicyDB(appCtx, db, manager.ops)
+		}
+	}
+	manager.reconcile()
+
 	app.syncUpstreamCircuits(cfg)
 	app.routeMgr, err = NewRouteManager(app, 8)
 	if err != nil {
@@ -1361,6 +1378,9 @@ func (a *App) validateTemplates() error {
 			return fmt.Errorf("%s: %w", item.name, err)
 		}
 	}
+	if err := templates.ExecuteTemplate(io.Discard, "routing.html.tmpl", policyPageData{Title: "Routing", Path: "/routing"}); err != nil {
+		return fmt.Errorf("routing.html.tmpl: %w", err)
+	}
 	stats := a.statsSnapshot()
 	stats.Title = "Statistics"
 	stats.Path = "/statistics"
@@ -1547,7 +1567,7 @@ func initDB(db *sql.DB) error {
 	if err := ensureDNSRecordSourceModeColumn(db); err != nil {
 		return err
 	}
-	return nil
+	return initPolicyDB(db)
 }
 
 func readSettings(db *sql.DB) (map[string]string, error) {
@@ -2489,6 +2509,11 @@ func (a *App) startHTTP() error {
 	mux.HandleFunc("/upstreams", a.handleUpstreamsPage)
 	mux.HandleFunc("/special-domains", a.handleSpecialDomainsPage)
 	mux.HandleFunc("/dns-records", a.handleDNSRecordsPage)
+	mux.HandleFunc("/routing", a.handlePolicyPage)
+	mux.HandleFunc("/routing/save", a.handlePolicySave)
+	mux.HandleFunc("/routing/delete", a.handlePolicyDelete)
+	mux.HandleFunc("/routing/import", a.handlePolicyImport)
+	mux.HandleFunc("/routing/reconcile", a.handlePolicyReconcile)
 	mux.HandleFunc("/reload", a.handleReload)
 	mux.HandleFunc("/routes/reload", a.handleRoutesReload)
 	mux.HandleFunc("/routes/errors", a.handleRouteErrors)
@@ -2756,7 +2781,7 @@ func adminReturnPath(r *http.Request, fallback string) string {
 		return fallback
 	}
 	switch parsed.Path {
-	case "/", "/settings", "/upstreams", "/special-domains", "/dns-records", "/statistics":
+	case "/", "/settings", "/upstreams", "/special-domains", "/dns-records", "/statistics", "/routing":
 		if parsed.RawQuery != "" {
 			return parsed.Path + "?" + parsed.RawQuery
 		}
