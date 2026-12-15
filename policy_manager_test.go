@@ -68,6 +68,8 @@ func TestPolicyRestoreAndIdempotence(t *testing.T) {
 	rules=rules[:1]
 	if err:=m.reconcileOnce();err!=nil{t.Fatal(err)}
 	if len(routes)!=3 || len(rules)!=2 {t.Fatal("missing route or rule not restored")}
+	stats:=m.metricsSnapshot()
+	if stats.routesActive!=3 || stats.rulesActive!=2 || stats.routesRestored!=1 || stats.rulesRestored!=1 || stats.errors!=0 {t.Fatalf("incorrect recovery metrics: %+v",stats)}
 	if routes[2].Priority!=1024 || !routes[2].Src.Equal(net.ParseIP("2001:db8::2")) {t.Fatal("IPv6 attributes lost")}
 }
 
@@ -87,6 +89,7 @@ func TestPolicyPendingAndForeignConflict(t *testing.T) {
 	}
 	m:=newPolicyManager(cfg,ops)
 	if err:=m.reconcileOnce();err==nil{t.Fatal("missing interface must report pending")}
+	if stats:=m.metricsSnapshot();stats.routesActive!=0 || stats.rulesActive!=1 || stats.errors!=1 {t.Fatalf("incorrect pending metrics: %+v",stats)}
 	available=true
 	if err:=m.reconcileOnce();err!=nil{t.Fatal(err)}
 	routes[0].Protocol=unix.RTPROT_KERNEL

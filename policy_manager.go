@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/vishvananda/netlink"
@@ -225,14 +226,35 @@ func policyRuleEqual(a, b netlink.Rule) bool {
 		a.UIDRange == nil && b.UIDRange == nil && (a.Type == 0 || a.Type == b.Type)
 }
 
+type policyMetrics struct {
+	routesConfigured, routesActive int
+	rulesConfigured, rulesActive int
+	routesRestored, rulesRestored, errors uint64
+}
+
 type policyManager struct {
 	cfg policyConfig
 	ops policyOps
 	lastError string
+	metricsMu sync.RWMutex
+	metrics policyMetrics
+	routeReady map[int]bool
+	ruleReady map[int]bool
 }
 
 func newPolicyManager(cfg policyConfig, ops policyOps) *policyManager {
-	return &policyManager{cfg: cfg, ops: ops}
+	return &policyManager{
+		cfg: cfg, ops: ops,
+		metrics: policyMetrics{routesConfigured: len(cfg.Routes), rulesConfigured: len(cfg.Rules)},
+		routeReady: make(map[int]bool),
+		ruleReady: make(map[int]bool),
+	}
+}
+
+func (m *policyManager) metricsSnapshot() policyMetrics {
+	m.metricsMu.RLock()
+	defer m.metricsMu.RUnlock()
+	return m.metrics
 }
 
 func (m *policyManager) ensureRoute(spec policyStaticRoute) (bool, error) {
@@ -284,19 +306,42 @@ func (m *policyManager) ensureRule(spec policyRule) (bool, error) {
 // interface or address is retried rather than preventing DNS service startup.
 func (m *policyManager) reconcileOnce() error {
 	var errs []error
+	stats := m.metricsSnapshot()
+	stats.routesActive, stats.rulesActive = 0, 0
 	for _, gateway := range []bool{false, true} {
-		for _, spec := range m.cfg.Routes {
+		for i, spec := range m.cfg.Routes {
 			if (spec.Gateway != "") != gateway { continue }
 			changed, err := m.ensureRoute(spec)
-			if err != nil { errs = append(errs, fmt.Errorf("route %s table %d: %w", spec.Destination, spec.Table, err))
-			} else if changed { log.Printf("POLICY_ROUTE_ENSURED dst=%s table=%d", spec.Destination, spec.Table) }
+			if err != nil {
+				stats.errors++
+				errs = append(errs, fmt.Errorf("route %s table %d: %w", spec.Destination, spec.Table, err))
+				continue
+			}
+			stats.routesActive++
+			if changed {
+				if m.routeReady[i] { stats.routesRestored++ }
+				log.Printf("POLICY_ROUTE_ENSURED dst=%s table=%d", spec.Destination, spec.Table)
+			}
+			m.routeReady[i] = true
 		}
 	}
-	for _, spec := range m.cfg.Rules {
+	for i, spec := range m.cfg.Rules {
 		changed, err := m.ensureRule(spec)
-		if err != nil { errs = append(errs, fmt.Errorf("rule family %d priority %d: %w", spec.Family, spec.Priority, err))
-		} else if changed { log.Printf("POLICY_RULE_ENSURED family=%d priority=%d table=%d", spec.Family, spec.Priority, spec.Table) }
+		if err != nil {
+			stats.errors++
+			errs = append(errs, fmt.Errorf("rule family %d priority %d: %w", spec.Family, spec.Priority, err))
+			continue
+		}
+		stats.rulesActive++
+		if changed {
+			if m.ruleReady[i] { stats.rulesRestored++ }
+			log.Printf("POLICY_RULE_ENSURED family=%d priority=%d table=%d", spec.Family, spec.Priority, spec.Table)
+		}
+		m.ruleReady[i] = true
 	}
+	m.metricsMu.Lock()
+	m.metrics = stats
+	m.metricsMu.Unlock()
 	return errors.Join(errs...)
 }
 

@@ -67,3 +67,11 @@ sudo unshare --net env DNS_ROUTE_POLICY_NETNS_TEST=1 /tmp/dns-route-policy.test 
 ```
 
 This test is skipped by default and is enabled in the feature branch CI.
+
+## Monitoring
+
+The existing `/metrics` endpoint exports `dns_route_static_routes_*` and
+`dns_route_policy_rules_*` configured, active, pending and restored counters,
+plus `dns_route_policy_reconcile_errors_total`. Initial installations are
+not counted as restorations; active/pending reflect the last reconciliation.
+Policy metrics are present only when the policy configuration is enabled.

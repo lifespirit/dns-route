@@ -302,6 +302,7 @@ type RouteManager struct {
 
 type App struct {
 	db *sql.DB
+	policyMgr *policyManager
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -609,6 +610,7 @@ func main() {
 			log.Fatalf("load policy config: %v", err)
 		}
 		manager := newPolicyManager(policy, linuxPolicyOps())
+		app.policyMgr = manager
 		manager.reconcile()
 		go manager.run(appCtx)
 	}
@@ -4641,6 +4643,18 @@ func (a *App) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	}
 	counter := func(name string, v uint64, help string) {
 		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s counter\n%s %d\n", name, help, name, name, v)
+	}
+	if a.policyMgr != nil {
+		p := a.policyMgr.metricsSnapshot()
+		gauge("dns_route_static_routes_configured", p.routesConfigured, "configured static routes")
+		gauge("dns_route_static_routes_active", p.routesActive, "static routes verified or installed in last reconciliation")
+		gauge("dns_route_static_routes_pending", p.routesConfigured-p.routesActive, "static routes pending in last reconciliation")
+		counter("dns_route_static_routes_restored_total", p.routesRestored, "previously ready static routes repaired by policy manager")
+		gauge("dns_route_policy_rules_configured", p.rulesConfigured, "configured policy rules")
+		gauge("dns_route_policy_rules_active", p.rulesActive, "policy rules verified or installed in last reconciliation")
+		gauge("dns_route_policy_rules_pending", p.rulesConfigured-p.rulesActive, "policy rules pending in last reconciliation")
+		counter("dns_route_policy_rules_restored_total", p.rulesRestored, "previously ready policy rules repaired by policy manager")
+		counter("dns_route_policy_reconcile_errors_total", p.errors, "failed policy object reconciliation attempts")
 	}
 	gauge("dns_route_uptime_seconds", int64(time.Since(a.startedAt).Seconds()), "process uptime in seconds")
 	gauge("dns_route_cache_entries", s.CacheEntries, "number of cache entries")
