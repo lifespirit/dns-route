@@ -64,7 +64,7 @@ To test real Netlink deletion and repair in an isolated Linux network namespace:
 
 ```sh
 go test -c -o /tmp/dns-route-policy.test
-sudo unshare --net env DNS_ROUTE_POLICY_NETNS_TEST=1 /tmp/dns-route-policy.test -test.run '^TestPolicyNetNS(Restore|SQLite) -test.v
+sudo unshare --net env DNS_ROUTE_POLICY_NETNS_TEST=1 /tmp/dns-route-policy.test -test.run '^TestPolicyNetNS(Restore|SQLite)$' -test.v
 ```
 
 This test is skipped by default and is enabled in the feature branch CI.

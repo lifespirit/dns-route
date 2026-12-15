@@ -21,5 +21,4 @@ jobs:
       - run: go test ./...
       - run: go test -race ./...
       - run: go test -c -o /tmp/dns-route-policy.test
-      - run: sudo unshare --net env DNS_ROUTE_POLICY_NETNS_TEST=1 /tmp/dns-route-policy.test -test.run '^TestPolicyNetNS(Restore|SQLite) -test.v
- -test.v
+      - run: sudo unshare --net env DNS_ROUTE_POLICY_NETNS_TEST=1 /tmp/dns-route-policy.test -test.run '^TestPolicyNetNS(Restore|SQLite)$' -test.v
