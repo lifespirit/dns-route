@@ -248,6 +248,7 @@ type policyManager struct {
 	bgpReady []RouteIntent
 	syncBGP func() error
 	refreshConfig func() (policyConfig, error, error) // config, cleanup error, read error
+	configMu *sync.Mutex
 	wake chan struct{}
 	status map[string]string
 	routeReady map[int]bool
@@ -390,6 +391,10 @@ func (m *policyManager) reconcileOnce() error {
 }
 
 func (m *policyManager) reconcile() {
+	if m.configMu != nil {
+		m.configMu.Lock()
+		defer m.configMu.Unlock()
+	}
 	var cleanupErr error
 	if m.refreshConfig != nil {
 		cfg, cleanup, err := m.refreshConfig()

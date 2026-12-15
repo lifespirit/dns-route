@@ -624,6 +624,7 @@ func main() {
 	manager := newPolicyManager(policy, linuxPolicyOps())
 	app.policyMgr = manager
 	if app.policyFile == "" {
+		manager.configMu = &app.policyDBMu
 		manager.refreshConfig = func() (policyConfig, error, error) {
 			return refreshPolicyDB(appCtx, db, manager.ops)
 		}
