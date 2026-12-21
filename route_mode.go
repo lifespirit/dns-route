@@ -63,12 +63,14 @@ func parseRoutingSettings(settings map[string]string) (RoutingSettings, error) {
 	}
 	out.Mode = mode
 
-	if v := strings.TrimSpace(settings["route_table"]); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 0 {
-			return RoutingSettings{}, fmt.Errorf("invalid route_table=%q", v)
+	tableSetting, ok := settings["default_route_table"]
+	if !ok { tableSetting = settings["route_table"] }
+	if v := strings.TrimSpace(tableSetting); v != "" {
+		n, err := strconv.ParseUint(v, 10, 32)
+		if err != nil {
+			return RoutingSettings{}, fmt.Errorf("invalid default_route_table=%q", v)
 		}
-		out.Table = n
+		out.Table = int(n)
 	}
 	if v := strings.TrimSpace(settings["route_ipv4"]); v != "" {
 		out.IPv4 = isTrueString(v)

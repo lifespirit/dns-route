@@ -6,7 +6,10 @@
   <form id="special-add-form" method="post" action="/special/add">
     <input type="hidden" name="return" value="{{$return}}">
     <input type="text" name="domain" placeholder="example.com or *.example.com" required>
+    <select name="routing_type"><option value="route">Route</option><option value="ipset">IPSet</option></select>
+    <input name="routing_target" placeholder="Default (table number or ipset name)">
   </form>
+  <p><small>Empty target uses the global default: route table {{.Config.RouteTable}}, ipset {{if .Config.DefaultIPSet}}{{.Config.DefaultIPSet}}{{else}}not configured{{end}}.</small></p>
   <div class="actions" aria-label="Special-domain actions">
     <button type="submit" form="special-add-form">Add special domain</button>
     <form id="special-import-form" class="inline" method="post" action="/special/import" enctype="multipart/form-data">
@@ -16,7 +19,7 @@
     <button type="button" onclick="document.getElementById('special-import-file').click()">Import CSV</button>
     <form class="inline" method="get" action="/special/export"><button type="submit">Export CSV</button></form>
   </div>
-  <p><small>Each CSV row contains one domain or one leading wildcard such as <code>*.yandex.ru</code>. A normal domain matches the domain itself and all subdomains; a wildcard matches subdomains only. Imported rows are stored in SQLite. Export contains persistent database rows only.</small></p>
+  <p><small>Each CSV row contains a domain, optionally followed by routing type and target (e.g. <code>youtube.com,ipset,zapret</code>). A leading wildcard such as <code>*.yandex.ru</code> is supported. A normal domain matches the domain itself and all subdomains; a wildcard matches subdomains only. Imported rows are stored in SQLite. Export contains persistent database rows only.</small></p>
 
   <div class="pagination">
     <span>{{.SpecialTotalDomains}} domains · page {{.SpecialPage}} of {{.SpecialTotalPages}}</span>
@@ -27,8 +30,9 @@
   </div>
 
   <table>
-    <tr><th>Domain pattern</th><th>Action</th></tr>
-    {{range .SpecialDomains}}<tr><td>{{.}}</td><td><form class="inline" method="post" action="/special/delete"><input type="hidden" name="return" value="{{$return}}"><input type="hidden" name="domain" value="{{.}}"><button type="submit">Delete</button></form></td></tr>{{else}}<tr><td colspan="2" class="muted">No persistent special domains configured.</td></tr>{{end}}
+    <tr><th>Domain pattern</th><th>Routing type and target</th><th>Action</th></tr>
+    {{$policies := .SpecialPolicies}}
+    {{range .SpecialDomains}}<tr><td>{{.}}</td><td><form method="post" action="/special/add" class="inline"><input type="hidden" name="return" value="{{$return}}"><input type="hidden" name="domain" value="{{.}}">{{$p := index $policies .}}<select name="routing_type"><option value="route" {{if ne $p.Type "ipset"}}selected{{end}}>Route</option><option value="ipset" {{if eq $p.Type "ipset"}}selected{{end}}>IPSet</option></select><input name="routing_target" value="{{$p.Target}}" placeholder="Default"><button type="submit">Save</button></form></td><td><form class="inline" method="post" action="/special/delete"><input type="hidden" name="return" value="{{$return}}"><input type="hidden" name="domain" value="{{.}}"><button type="submit">Delete</button></form></td></tr>{{else}}<tr><td colspan="3" class="muted">No persistent special domains configured.</td></tr>{{end}}
   </table>
 
   <div class="pagination">

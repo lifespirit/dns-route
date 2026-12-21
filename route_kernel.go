@@ -25,6 +25,7 @@ type KernelRouteBackend struct {
 
 	snapshotMu sync.RWMutex
 	snapshot   []netip.Prefix
+	extra map[int]*KernelRouteBackend
 }
 
 func NewKernelRouteBackend(app *App) *KernelRouteBackend {
@@ -41,6 +42,15 @@ func NewKernelRouteBackendForConfig(app *App, cfg *Config) *KernelRouteBackend {
 		listRoutes:   listKernelRoutes,
 		replaceRoute: replaceKernelRoute,
 	}
+	if cfg != nil {
+		for _, table := range cfg.routeTables() {
+			if table == effectiveRouteTable(cfg.RouteTable) { continue }
+			childCfg := *cfg
+			childCfg.RouteTable = table
+			if backend.extra == nil { backend.extra = make(map[int]*KernelRouteBackend) }
+			backend.extra[table] = &KernelRouteBackend{app: app, cfg: &childCfg, ops: backend.ops}
+		}
+	}
 	return backend
 }
 
@@ -51,7 +61,9 @@ func (b *KernelRouteBackend) Close() error { return nil }
 func (b *KernelRouteBackend) SnapshotSize() int {
 	b.snapshotMu.RLock()
 	defer b.snapshotMu.RUnlock()
-	return len(b.snapshot)
+	total := len(b.snapshot)
+	for _, child := range b.extra { total += child.SnapshotSize() }
+	return total
 }
 
 func (b *KernelRouteBackend) SnapshotRoutes() []RouteIntent {
@@ -67,6 +79,7 @@ func (b *KernelRouteBackend) SnapshotRoutes() []RouteIntent {
 			ResolvedBy: PrefixSourceKernel,
 		})
 	}
+	for _, child := range b.extra { routes = append(routes, child.SnapshotRoutes()...) }
 	return routes
 }
 
@@ -106,7 +119,17 @@ func (b *KernelRouteBackend) Reload(ctx context.Context) error {
 	b.snapshotMu.Lock()
 	b.snapshot = prefixes
 	b.snapshotMu.Unlock()
+	for _, child := range b.extra {
+		if err := child.Reload(ctx); err != nil { return err }
+	}
 	return nil
+}
+
+// The route manager must ask about the selected table, not a union of tables.
+func (b *KernelRouteBackend) CoversAddressInTable(addr netip.Addr, table int) bool {
+	if table == 0 || table == effectiveRouteTable(b.cfg.RouteTable) { return b.CoversAddress(addr) }
+	child := b.extra[table]
+	return child != nil && child.CoversAddress(addr)
 }
 
 func (b *KernelRouteBackend) CoversAddress(addr netip.Addr) bool {
@@ -198,6 +221,11 @@ func (b *KernelRouteBackend) ensure(ctx context.Context, route RouteIntent, exac
 		return ApplyResult{}, fmt.Errorf("kernel route replacement is not configured")
 	}
 
+	if route.Table != 0 && route.Table != effectiveRouteTable(b.cfg.RouteTable) {
+		child := b.extra[route.Table]
+		if child == nil { return ApplyResult{}, fmt.Errorf("route table %d is not configured", route.Table) }
+		return child.ensure(ctx, route, exact)
+	}
 	route, err := validateRouteIntent(route)
 	if err != nil {
 		return ApplyResult{}, err
@@ -231,7 +259,7 @@ func (b *KernelRouteBackend) ensure(ctx context.Context, route RouteIntent, exac
 		atomic.AddUint64(&b.app.routeAddErrors, 1)
 		reloadErr := b.Reload(ctx)
 		recovered := reloadErr == nil && present(route.Prefix)
-		b.app.recordRouteAddError(route.IP.String(), route.Prefix.String(), err, reloadErr, recovered)
+		b.app.recordRouteAddErrorForConfig(b.cfg, route.IP.String(), route.Prefix.String(), err, reloadErr, recovered)
 		if recovered {
 			// The route appeared without a successful RouteReplace from this
 			// operation. Do not disturb existing conntrack entries.

@@ -14,6 +14,7 @@ type RouteIntent struct {
 	IP         netip.Addr
 	Prefix     netip.Prefix
 	ResolvedBy PrefixSource
+	Table int // 0 selects the configured default table
 }
 
 // ApplyResult describes the state of one route backend after Ensure returns.

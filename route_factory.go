@@ -81,6 +81,7 @@ func sameRouteBackendConfig(a, b *Config) bool {
 		return a == b
 	}
 	return a.RouteMode == b.RouteMode &&
+		sameRouteTables(a, b) &&
 		a.RouteTable == b.RouteTable &&
 		a.RouteIPv4 == b.RouteIPv4 &&
 		a.RouteIPv6 == b.RouteIPv6 &&
@@ -88,4 +89,12 @@ func sameRouteBackendConfig(a, b *Config) bool {
 		a.WGGatewayV4 == b.WGGatewayV4 &&
 		a.WGGatewayV6 == b.WGGatewayV6 &&
 		a.BGP == b.BGP
+}
+
+
+func sameRouteTables(a, b *Config) bool {
+	x, y := a.routeTables(), b.routeTables()
+	if len(x) != len(y) { return false }
+	for i := range x { if x[i] != y[i] { return false } }
+	return true
 }

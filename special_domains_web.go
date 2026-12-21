@@ -11,6 +11,7 @@ const specialDomainPageSize = 20
 
 type SpecialDomainPageView struct {
 	Patterns     []string
+	Policies     map[string]DomainPolicy
 	Page         int
 	TotalPages   int
 	TotalDomains int
@@ -34,6 +35,7 @@ func loadSpecialDomainPage(db *sql.DB, requestedPage int) (SpecialDomainPageView
 	view := SpecialDomainPageView{
 		Page:       requestedPage,
 		TotalPages: 1,
+		Policies: make(map[string]DomainPolicy),
 	}
 	if view.Page < 1 {
 		view.Page = 1
@@ -54,17 +56,18 @@ func loadSpecialDomainPage(db *sql.DB, requestedPage int) (SpecialDomainPageView
 	}
 
 	offset := (view.Page - 1) * specialDomainPageSize
-	rows, err := db.Query(`SELECT domain FROM special_domains WHERE enabled = 1 ORDER BY domain LIMIT ? OFFSET ?`, specialDomainPageSize, offset)
+	rows, err := db.Query(`SELECT domain, routing_type, routing_target FROM special_domains WHERE enabled = 1 ORDER BY domain LIMIT ? OFFSET ?`, specialDomainPageSize, offset)
 	if err != nil {
 		return SpecialDomainPageView{}, fmt.Errorf("list special domains: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var pattern string
-		if err := rows.Scan(&pattern); err != nil {
+		var pattern, kind, target string
+		if err := rows.Scan(&pattern, &kind, &target); err != nil {
 			return SpecialDomainPageView{}, fmt.Errorf("scan special domain: %w", err)
 		}
 		view.Patterns = append(view.Patterns, pattern)
+		view.Policies[pattern] = DomainPolicy{Type: kind, Target: target}
 	}
 	if err := rows.Err(); err != nil {
 		return SpecialDomainPageView{}, fmt.Errorf("iterate special domains: %w", err)

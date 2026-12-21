@@ -117,7 +117,7 @@ func TestAdminPageDataPopulatesRuntimeSpecialDomainCount(t *testing.T) {
 	html := out.String()
 	for _, want := range []string{
 		"<tr><td>Special domains</td><td>3</td></tr>",
-		"<tr><td>Route table</td><td>254 <small>(configured: 0)</small></td></tr>",
+		"<tr><td>Default route table</td><td>254 <small>(configured: 0)</small></td></tr>",
 	} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("runtime HTML missing %q", want)

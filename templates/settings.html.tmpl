@@ -21,7 +21,8 @@
             <small>kernel+bgp installs the exact prefix in the configured kernel table before announcing it.</small>
           </td>
         </tr>
-        <tr><td>route_table</td><td><input type="number" min="0" name="route_table" value="{{.Config.RouteTable}}"><br><small>0 means the main table (254). In kernel+bgp this table is mirrored into BGP on startup and manual route reload.</small></td></tr>
+        <tr><td>default_ipset</td><td><input name="default_ipset" value="{{.Config.DefaultIPSet}}" maxlength="30" placeholder="dnsroute_zapret"><br><small>Optional base name; IPv6 uses a suffix of 6.</small></td></tr>
+        <tr><td>default_route_table</td><td><input type="number" min="0" name="default_route_table" value="{{.Config.RouteTable}}"><br><small>0 means the main table (254). Used when a domain has no explicit route table.</small></td></tr>
         <tr><td>route_ipv4</td><td><input type="hidden" name="route_ipv4" value="0"><label><input type="checkbox" name="route_ipv4" value="1" {{if .Config.RouteIPv4}}checked{{end}}> Program routes from A records</label></td></tr>
         <tr><td>route_ipv6</td><td><input type="hidden" name="route_ipv6" value="0"><label><input type="checkbox" name="route_ipv6" value="1" {{if .Config.RouteIPv6}}checked{{end}}> Program routes from AAAA records</label></td></tr>
         <tr><td>bgp_local_asn</td><td><input type="number" min="1" max="4294967295" name="bgp_local_asn" value="{{if .Config.BGP.LocalASN}}{{.Config.BGP.LocalASN}}{{end}}"></td></tr>

@@ -105,7 +105,7 @@ A route is considered only when all of the following are true:
 
 With `lookup_cidr=1`, dns-route queries Team Cymru and uses a covering prefix when one is available. Otherwise it falls back to `/32` for IPv4 or `/128` for IPv6.
 
-`route_table=0` means Linux main table `254`. A dedicated policy-routing table is usually safer for split routing and avoids interference from unrelated routes already present in the main table.
+`default_route_table=0` means Linux main table `254`. A dedicated policy-routing table is usually safer for split routing and avoids interference from unrelated routes already present in the main table.
 
 ## License
 

@@ -364,3 +364,5 @@ This is expected atomic behavior. Fix the failing source and run **Reload source
 - A changed special-domain list can redirect large destination prefixes when Team Cymru aggregation is enabled.
 - A DNS-record source can suppress or replace name resolution.
 - Filesystem sources are opened with the daemon's privileges; restrict who can change their locations and contents.
+
+Special domains also accept a routing type and an optional target: `example.com,route,202` or `youtube.com,ipset,zapret`. An empty target inherits the global default. Legacy one-column CSV remains compatible; export retains non-default policies.
