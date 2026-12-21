@@ -10,8 +10,8 @@ import (
 )
 
 const (
-	dnsRecordPageSize       = 20
-	dnsRecordSearchMaxBytes = 512
+	dnsRecordPageSize    = 20
+	domainSearchMaxBytes = 512
 )
 
 // DNSRecordWebSource keeps the parsed, immutable rules of one external source
@@ -115,10 +115,10 @@ func dnsRecordPageURL(query string, page int) string {
 	return "/dns-records"
 }
 
-func compileDNSRecordSearch(raw string) (func(string) bool, error) {
+func compileDomainSearch(raw string) (func(string) bool, error) {
 	raw = strings.TrimSpace(raw)
-	if len(raw) > dnsRecordSearchMaxBytes {
-		return nil, fmt.Errorf("search expression exceeds %d bytes", dnsRecordSearchMaxBytes)
+	if len(raw) > domainSearchMaxBytes {
+		return nil, fmt.Errorf("search expression exceeds %d bytes", domainSearchMaxBytes)
 	}
 	if raw == "" {
 		return func(string) bool { return true }, nil
@@ -151,7 +151,7 @@ func (idx *DNSRecordWebIndex) page(rawQuery string, requestedPage int, defaultTT
 		return view
 	}
 
-	match, err := compileDNSRecordSearch(rawQuery)
+	match, err := compileDomainSearch(rawQuery)
 	if err != nil {
 		view.SearchError = err.Error()
 		return view

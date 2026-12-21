@@ -25,6 +25,8 @@ client DNS query
 
 ![dns-route admin panel](docs/admin_panel.png)
 
+*Screenshot of the previous admin panel layout.*
+
 ## Features
 
 - DNS listeners on multiple IPv4 and IPv6 addresses, over both UDP and TCP.
@@ -40,7 +42,7 @@ client DNS query
 - Optional Team Cymru DNS TXT lookup to replace host routes with covering BGP prefixes.
 - Route backends: Linux kernel, embedded GoBGP, or `kernel+bgp`.
 - Optional reply-before-route mode with asynchronous route installation and conntrack reset after a newly installed kernel route.
-- SQLite-backed transactional configuration and an embedded web admin panel.
+- SQLite-backed transactional configuration and an embedded Bootstrap 5 web admin panel (no external CDN).
 - Runtime pages, statistics, route diagnostics, and Prometheus metrics.
 - Graceful shutdown on `SIGINT` and `SIGTERM`.
 

@@ -2,7 +2,7 @@
 {{template "admin_header" .}}
 <div class="card">
   <h2>Runtime</h2>
-  <table>
+  <div class="table-responsive"><table class="table table-sm">
     <tr><td>Started at</td><td>{{.StartedAt}}</td></tr>
     <tr><td>Uptime</td><td>{{.Uptime}}</td></tr>
     <tr><td>Cache entries</td><td>{{.CacheEntries}}</td></tr>
@@ -12,12 +12,12 @@
     <tr><td>Kernel route snapshot entries</td><td>{{.KernelRouteSnapshot}}</td></tr>
     <tr><td>IP cache entries</td><td>{{.IPCacheEntries}}</td></tr>
     <tr><td>Route prefix cache entries</td><td>{{.CIDRCacheEntries}}</td></tr>
-  </table>
+  </table></div>
 </div>
 
 <div class="card section-gap">
   <h2>Configuration</h2>
-  <table>
+  <div class="table-responsive"><table class="table table-sm">
     <tr><td>Listen addrs</td><td>{{.ListenAddrs}}</td></tr>
     <tr><td>Default upstreams</td><td>{{.Upstreams}}</td></tr>
     <tr><td>Conditional forward zones</td><td>{{.ActiveForwardZones}} active / {{.ForwardZones}} configured</td></tr>
@@ -38,12 +38,12 @@
     <tr><td>WG interface</td><td>{{.WGInterface}}</td></tr>
     <tr><td>WG gateway v4</td><td>{{.WGGatewayV4}}</td></tr>
     <tr><td>WG gateway v6</td><td>{{.WGGatewayV6}}</td></tr>
-  </table>
+  </table></div>
 </div>
 
 <div class="card section-gap">
   <h2>BGP</h2>
-  <table>
+  <div class="table-responsive"><table class="table table-sm">
     <tr><td>Status</td><td>{{if .BGP.Enabled}}<span class="badge {{.BGP.State}}">{{.BGP.State}}</span>{{else}}<span class="badge disabled">disabled</span>{{end}}</td></tr>
     {{if .BGP.Enabled}}
     <tr><td>Backend ready</td><td>{{.BGP.Ready}}{{if .BGP.RequireEstablished}} <small>(requires Established)</small>{{end}}</td></tr>
@@ -56,12 +56,12 @@
     <tr><td>Desired prefixes</td><td>{{.BGP.DesiredPrefixes}}</td></tr>
     <tr><td>Loc-RIB prefixes</td><td>{{.BGP.AnnouncedPrefixes}}</td></tr>
     {{end}}
-  </table>
+  </table></div>
 </div>
 
 <div class="card section-gap">
   <h2>Counters</h2>
-  <table>
+  <div class="table-responsive"><table class="table table-sm">
     <tr><td>Total queries</td><td>{{.TotalQueries}}</td></tr>
     <tr><td>Cache hits</td><td>{{.CacheHits}}</td></tr>
     <tr><td>Cache misses</td><td>{{.CacheMisses}}</td></tr>
@@ -81,22 +81,22 @@
     <tr><td>Listener recoveries</td><td>{{.ListenerRecoveries}}</td></tr>
     <tr><td>Team Cymru lookup attempts</td><td>{{.LookupCIDRAttempts}}</td></tr>
     <tr><td>Team Cymru lookup failed</td><td>{{.LookupCIDRFailed}}</td></tr>
-  </table>
+  </table></div>
 </div>
 
 <div class="card section-gap">
   <h2>Outbound policies</h2>
-  <table>
+  <div class="table-responsive"><table class="table table-sm">
     <tr><th>Policy</th><th>Selected</th><th>Success</th><th>DNS errors</th><th>Transport errors</th></tr>
     {{range .ForwardPolicies}}
     <tr><td>{{if eq .Policy "default"}}default{{else}}*.{{.Policy}}{{end}}</td><td>{{.Selected}}</td><td>{{.Success}}</td><td>{{.DNSFailures}}</td><td>{{.Errors}}</td></tr>
     {{else}}<tr><td colspan="5" class="muted">No forwarding policies.</td></tr>{{end}}
-  </table>
+  </table></div>
 </div>
 
 <div class="card section-gap">
   <h2>Listeners</h2>
-  <table>
+  <div class="table-responsive"><table class="table table-sm">
     <tr><th>Network</th><th>Address</th><th>State</th><th>FreeBind</th><th>Attempts / time</th><th>Last error</th></tr>
     {{range .ListenerStates}}
     <tr>
@@ -108,12 +108,12 @@
       <td class="error-text">{{if .LastError}}{{.LastError}}{{else}}<span class="muted">—</span>{{end}}</td>
     </tr>
     {{else}}<tr><td colspan="6" class="muted">No listener sockets configured.</td></tr>{{end}}
-  </table>
+  </table></div>
 </div>
 
 <div class="card section-gap">
   <h2>Upstream circuit breakers</h2>
-  <table>
+  <div class="table-responsive"><table class="table table-sm">
     <tr>
       <th>Upstream</th><th>Scopes</th><th>Protocol</th><th>State</th><th>Consecutive failures</th>
       <th>Requests</th><th>Skipped</th><th>Open / recover</th><th>Last activity</th><th>Last error</th>
@@ -132,7 +132,8 @@
       <td class="error-text">{{if .LastError}}{{.LastError}}{{else}}<span class="muted">—</span>{{end}}</td>
     </tr>
     {{else}}<tr><td colspan="10" class="muted">No upstreams configured.</td></tr>{{end}}
-  </table>
+  </table></div>
 </div>
 {{template "admin_footer" .}}
 {{end}}
+

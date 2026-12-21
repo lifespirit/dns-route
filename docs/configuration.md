@@ -315,6 +315,8 @@ Each pattern has exactly one routing type (`route` or `ipset`) and an optional t
 - iptables, fwmark, policy rules and zapret2 are external to dns-route. IPSet actions never create kernel or BGP routes. Old kernel routes are not automatically removed when changing a policy, because other domains may share them; remove conflicting routes manually.
 - The most specific matching pattern wins; persistent rows override identical external patterns.
 
+The Special domains web page searches persistent patterns across all pages: plain text matches a case-insensitive substring, and expressions enclosed in slashes use Go RE2 (for example `/googlevideo\.com$/`). The filter survives pagination and row mutations. External CSV sources are managed separately.
+
 CSV accepts the legacy one-column format or `domain,routing_type,routing_target`:
 
 ```csv

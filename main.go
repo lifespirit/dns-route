@@ -52,7 +52,7 @@ const (
 	ipv6FreeBind               = 78
 )
 
-//go:embed templates/*.tmpl
+//go:embed templates/*.tmpl static/bootstrap.min.css static/admin.css static/bootstrap.LICENSE
 var templateFS embed.FS
 
 var templates = template.Must(template.ParseFS(
@@ -471,6 +471,8 @@ type pageData struct {
 	SpecialDomains       []string
 	SpecialPolicies      map[string]DomainPolicy
 	SpecialDomainSources []SpecialDomainSourceState
+	SpecialQuery         string
+	SpecialSearchError   string
 	SpecialPage          int
 	SpecialTotalPages    int
 	SpecialTotalDomains  int
@@ -2550,6 +2552,7 @@ func (a *App) listenerViews() []listenerView {
 func (a *App) startHTTP() error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", a.handleAdmin)
+	mux.HandleFunc("/assets/", serveAdminAsset)
 	mux.HandleFunc("/settings", a.handleSettingsPage)
 	mux.HandleFunc("/upstreams", a.handleUpstreamsPage)
 	mux.HandleFunc("/special-domains", a.handleSpecialDomainsPage)
@@ -2733,13 +2736,15 @@ func (a *App) handleSpecialDomainsPage(w http.ResponseWriter, r *http.Request) {
 			page = parsed
 		}
 	}
-	view, err := loadSpecialDomainPage(a.db, page)
+	view, err := loadSpecialDomainPage(a.db, r.URL.Query().Get("q"), page)
 	if err != nil {
 		renderError(w, http.StatusInternalServerError, err)
 		return
 	}
 	data.SpecialDomains = view.Patterns
 	data.SpecialPolicies = view.Policies
+	data.SpecialQuery = view.Query
+	data.SpecialSearchError = view.SearchError
 	data.SpecialPage = view.Page
 	data.SpecialTotalPages = view.TotalPages
 	data.SpecialTotalDomains = view.TotalDomains

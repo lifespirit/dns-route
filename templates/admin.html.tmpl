@@ -2,7 +2,7 @@
 {{template "admin_header" .}}
 <div class="card">
   <h2>Runtime</h2>
-  <table>
+  <div class="table-responsive"><table class="table table-sm">
     <tr><td>Listen addresses</td><td>{{.Runtime.ListenAddrs}}</td></tr>
     <tr><td>Default upstreams</td><td>{{.Runtime.DefaultUpstreams}}</td></tr>
     <tr><td>Conditional forward zones</td><td>{{.Runtime.ActiveForwardZones}} active / {{.Runtime.ForwardZones}} configured</td></tr>
@@ -29,7 +29,7 @@
     <tr><td>BGP prefixes</td><td>desired: {{.BGP.DesiredPrefixes}}<br>Loc-RIB: {{.BGP.AnnouncedPrefixes}}</td></tr>
     <tr><td>BGP backend ready</td><td>{{.BGP.Ready}}{{if .BGP.RequireEstablished}} <small>(requires Established)</small>{{end}}</td></tr>
     {{end}}
-  </table>
+  </table></div>
 </div>
 {{template "admin_footer" .}}
 {{end}}

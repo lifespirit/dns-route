@@ -1,71 +1,87 @@
 {{define "settings.html.tmpl"}}
 {{template "admin_header" .}}
-<div class="grid">
-  <div class="card">
-    <h2>Global settings</h2>
-    <form method="post" action="/settings/save">
-      <input type="hidden" name="return" value="/settings">
-      <table>
-        <tr><th>Key</th><th>Value</th></tr>
-        <tr><td>wg_interface</td><td><input type="text" name="wg_interface" value="{{index .Settings "wg_interface"}}"></td></tr>
-        <tr><td>wg_gateway_v4</td><td><input type="text" name="wg_gateway_v4" value="{{index .Settings "wg_gateway_v4"}}"><br><small>IPv4 gateway for routes created from A records.</small></td></tr>
-        <tr><td>wg_gateway_v6</td><td><input type="text" name="wg_gateway_v6" value="{{index .Settings "wg_gateway_v6"}}"><br><small>AAAA routes are device-only when empty.</small></td></tr>
-        <tr>
-          <td>route_mode</td>
-          <td>
-            <select name="route_mode">
+<form method="post" action="/settings/save" id="settings-form">
+  <input type="hidden" name="return" value="/settings">
+  <div class="section-title-row">
+    <h1 class="h4 mb-0">Global settings</h1>
+    <button class="btn btn-primary" type="submit">Save settings</button>
+  </div>
+  <div class="row g-3 settings-grid">
+    <div class="col-xl-6">
+      <section class="card" aria-labelledby="vpn-settings-heading">
+        <h2 id="vpn-settings-heading">VPN</h2>
+        <div class="field-row"><label for="wg-interface" class="form-label">WG interface</label><div class="field-control"><input class="form-control" id="wg-interface" type="text" name="wg_interface" value="{{index .Settings "wg_interface"}}"></div></div>
+        <div class="field-row"><label for="wg-gateway-v4" class="form-label">IPv4 gateway</label><div class="field-control"><input class="form-control" id="wg-gateway-v4" type="text" name="wg_gateway_v4" value="{{index .Settings "wg_gateway_v4"}}"><div class="form-text">Gateway for routes created from A records.</div></div></div>
+        <div class="field-row"><label for="wg-gateway-v6" class="form-label">IPv6 gateway</label><div class="field-control"><input class="form-control" id="wg-gateway-v6" type="text" name="wg_gateway_v6" value="{{index .Settings "wg_gateway_v6"}}"><div class="form-text">AAAA routes are device-only when empty.</div></div></div>
+      </section>
+      <section class="card section-gap" aria-labelledby="route-settings-heading">
+        <h2 id="route-settings-heading">Routing &amp; defaults</h2>
+        <div class="field-row">
+          <label for="route-mode" class="form-label">Route mode</label>
+          <div class="field-control">
+            <select class="form-select" id="route-mode" name="route_mode">
               <option value="kernel" {{if eq .Config.RouteMode "kernel"}}selected{{end}}>kernel</option>
               <option value="bgp" {{if eq .Config.RouteMode "bgp"}}selected{{end}}>bgp</option>
               <option value="kernel+bgp" {{if eq .Config.RouteMode "kernel+bgp"}}selected{{end}}>kernel+bgp</option>
-            </select><br>
-            <small>kernel+bgp installs the exact prefix in the configured kernel table before announcing it.</small>
-          </td>
-        </tr>
-        <tr><td>default_ipset</td><td><input name="default_ipset" value="{{.Config.DefaultIPSet}}" maxlength="30" placeholder="dnsroute_zapret"><br><small>Optional base name; IPv6 uses a suffix of 6.</small></td></tr>
-        <tr><td>default_route_table</td><td><input type="number" min="0" name="default_route_table" value="{{.Config.RouteTable}}"><br><small>0 means the main table (254). Used when a domain has no explicit route table.</small></td></tr>
-        <tr><td>route_ipv4</td><td><input type="hidden" name="route_ipv4" value="0"><label><input type="checkbox" name="route_ipv4" value="1" {{if .Config.RouteIPv4}}checked{{end}}> Program routes from A records</label></td></tr>
-        <tr><td>route_ipv6</td><td><input type="hidden" name="route_ipv6" value="0"><label><input type="checkbox" name="route_ipv6" value="1" {{if .Config.RouteIPv6}}checked{{end}}> Program routes from AAAA records</label></td></tr>
-        <tr><td>bgp_local_asn</td><td><input type="number" min="1" max="4294967295" name="bgp_local_asn" value="{{if .Config.BGP.LocalASN}}{{.Config.BGP.LocalASN}}{{end}}"></td></tr>
-        <tr><td>bgp_router_id</td><td><input type="text" name="bgp_router_id" value="{{.Config.BGP.RouterID}}" placeholder="192.0.2.1"><br><small>Must be a non-zero IPv4 address.</small></td></tr>
-        <tr><td>bgp_peer_address</td><td><input type="text" name="bgp_peer_address" value="{{.Config.BGP.PeerAddress}}" placeholder="192.0.2.2 or 2001:db8::2"></td></tr>
-        <tr><td>bgp_peer_asn</td><td><input type="number" min="1" max="4294967295" name="bgp_peer_asn" value="{{if .Config.BGP.PeerASN}}{{.Config.BGP.PeerASN}}{{end}}"></td></tr>
-        <tr><td>bgp_local_address</td><td><input type="text" name="bgp_local_address" value="{{.Config.BGP.LocalAddress}}"><br><small>Optional source address for the BGP TCP connection.</small></td></tr>
-        <tr><td>bgp_next_hop_v4</td><td><input type="text" name="bgp_next_hop_v4" value="{{.Config.BGP.NextHopV4}}" placeholder="192.0.2.1"></td></tr>
-        <tr><td>bgp_next_hop_v6</td><td><input type="text" name="bgp_next_hop_v6" value="{{.Config.BGP.NextHopV6}}" placeholder="2001:db8::1"></td></tr>
-        <tr><td>bgp_multihop_ttl</td><td><input type="number" min="1" max="255" name="bgp_multihop_ttl" value="{{.Config.BGP.MultihopTTL}}"><br><small>1 for a directly connected eBGP peer.</small></td></tr>
-        <tr>
-          <td>bgp_password</td>
-          <td><input type="password" name="bgp_password" value="" autocomplete="new-password" placeholder="{{if .BGP.PasswordConfigured}}configured — blank keeps current{{else}}not configured{{end}}"><br><label><input type="checkbox" name="bgp_password_clear" value="1"> Clear configured password</label></td>
-        </tr>
-        <tr><td>bgp_require_established</td><td><input type="hidden" name="bgp_require_established" value="0"><label><input type="checkbox" name="bgp_require_established" value="1" {{if .Config.BGP.RequireEstablished}}checked{{end}}> Treat prefixes as ready only while the peer is Established</label></td></tr>
-        <tr><td>local_record_ttl</td><td><input type="number" min="0" name="local_record_ttl" value="{{.Config.DefaultTTL}}"></td></tr>
-        <tr><td>lookup_cidr</td><td><input type="hidden" name="lookup_cidr" value="0"><label><input type="checkbox" name="lookup_cidr" value="1" {{if .Config.LookupCIDR}}checked{{end}}> Team Cymru BGP prefix lookup</label></td></tr>
-        <tr><td>reply_before_route</td><td><input type="hidden" name="reply_before_route" value="0"><label><input type="checkbox" name="reply_before_route" value="1" {{if .Config.ReplyBeforeRoute}}checked{{end}}> Reply before route installation</label><br><small>Enabled: answer immediately, install route asynchronously, then reset conntrack only if a route was actually installed. Disabled: wait for route installation; return SERVFAIL on route failure.</small></td></tr>
-        <tr><td>listener_freebind</td><td><input type="hidden" name="listener_freebind" value="0"><label><input type="checkbox" name="listener_freebind" value="1" {{if .Config.ListenerFreeBind}}checked{{end}}> Bind addresses before they exist</label><br><small>Uses Linux IP_FREEBIND/IPV6_FREEBIND. When disabled, unavailable addresses remain pending and are retried every 3 seconds.</small></td></tr>
-      </table>
-      <p><button type="submit">Save settings</button></p>
-    </form>
+            </select>
+            <div class="form-text">kernel+bgp installs the exact prefix in the configured kernel table before announcing it.</div>
+          </div>
+        </div>
+        <div class="field-row"><label for="default-route-table" class="form-label">Default route table</label><div class="field-control"><input class="form-control" id="default-route-table" type="number" min="0" name="default_route_table" value="{{.Config.RouteTable}}"><div class="form-text">0 means the main table (254). Used when a domain has no explicit route table.</div></div></div>
+        <div class="field-row"><label for="default-ipset" class="form-label">Default IPSet</label><div class="field-control"><input class="form-control" id="default-ipset" type="text" name="default_ipset" value="{{.Config.DefaultIPSet}}" maxlength="30" placeholder="dnsroute_zapret"><div class="form-text">Optional base name; IPv6 uses a suffix of 6.</div></div></div>
+        <div class="field-row"><label for="route-ipv4" class="form-label">IPv4 routes</label><div class="field-control form-check"><input type="hidden" name="route_ipv4" value="0"><input class="form-check-input" id="route-ipv4" type="checkbox" name="route_ipv4" value="1" {{if .Config.RouteIPv4}}checked{{end}}><label class="form-check-label" for="route-ipv4">Program routes from A records</label></div></div>
+        <div class="field-row"><label for="route-ipv6" class="form-label">IPv6 routes</label><div class="field-control form-check"><input type="hidden" name="route_ipv6" value="0"><input class="form-check-input" id="route-ipv6" type="checkbox" name="route_ipv6" value="1" {{if .Config.RouteIPv6}}checked{{end}}><label class="form-check-label" for="route-ipv6">Program routes from AAAA records</label></div></div>
+        <div class="field-row"><label for="lookup-cidr" class="form-label">Prefix lookup</label><div class="field-control form-check"><input type="hidden" name="lookup_cidr" value="0"><input class="form-check-input" id="lookup-cidr" type="checkbox" name="lookup_cidr" value="1" {{if .Config.LookupCIDR}}checked{{end}}><label class="form-check-label" for="lookup-cidr">Team Cymru BGP prefix lookup</label></div></div>
+        <div class="field-row"><label for="reply-before-route" class="form-label">Reply before route</label><div class="field-control form-check"><input type="hidden" name="reply_before_route" value="0"><input class="form-check-input" id="reply-before-route" type="checkbox" name="reply_before_route" value="1" {{if .Config.ReplyBeforeRoute}}checked{{end}}><label class="form-check-label" for="reply-before-route">Install routes asynchronously</label><div class="form-text">Enabled: answer immediately, then reset conntrack only if a route was installed. Disabled: wait for route installation; return SERVFAIL on failure.</div></div></div>
+      </section>
+    </div>
+    <div class="col-xl-6">
+      <section class="card" aria-labelledby="bgp-settings-heading">
+        <h2 id="bgp-settings-heading">BGP</h2>
+        <div class="field-row"><label for="bgp-local-asn" class="form-label">Local ASN</label><div class="field-control"><input class="form-control" id="bgp-local-asn" type="number" min="1" max="4294967295" name="bgp_local_asn" value="{{if .Config.BGP.LocalASN}}{{.Config.BGP.LocalASN}}{{end}}"></div></div>
+        <div class="field-row"><label for="bgp-router-id" class="form-label">Router ID</label><div class="field-control"><input class="form-control" id="bgp-router-id" type="text" name="bgp_router_id" value="{{.Config.BGP.RouterID}}" placeholder="192.0.2.1"><div class="form-text">Must be a non-zero IPv4 address.</div></div></div>
+        <div class="field-row"><label for="bgp-peer-address" class="form-label">Peer address</label><div class="field-control"><input class="form-control" id="bgp-peer-address" type="text" name="bgp_peer_address" value="{{.Config.BGP.PeerAddress}}" placeholder="192.0.2.2 or 2001:db8::2"></div></div>
+        <div class="field-row"><label for="bgp-peer-asn" class="form-label">Peer ASN</label><div class="field-control"><input class="form-control" id="bgp-peer-asn" type="number" min="1" max="4294967295" name="bgp_peer_asn" value="{{if .Config.BGP.PeerASN}}{{.Config.BGP.PeerASN}}{{end}}"></div></div>
+        <div class="field-row"><label for="bgp-local-address" class="form-label">Local address</label><div class="field-control"><input class="form-control" id="bgp-local-address" type="text" name="bgp_local_address" value="{{.Config.BGP.LocalAddress}}"><div class="form-text">Optional source address for the BGP TCP connection.</div></div></div>
+        <div class="field-row"><label for="bgp-next-hop-v4" class="form-label">Next hop IPv4</label><div class="field-control"><input class="form-control" id="bgp-next-hop-v4" type="text" name="bgp_next_hop_v4" value="{{.Config.BGP.NextHopV4}}" placeholder="192.0.2.1"></div></div>
+        <div class="field-row"><label for="bgp-next-hop-v6" class="form-label">Next hop IPv6</label><div class="field-control"><input class="form-control" id="bgp-next-hop-v6" type="text" name="bgp_next_hop_v6" value="{{.Config.BGP.NextHopV6}}" placeholder="2001:db8::1"></div></div>
+        <div class="field-row"><label for="bgp-multihop-ttl" class="form-label">Multihop TTL</label><div class="field-control"><input class="form-control" id="bgp-multihop-ttl" type="number" min="1" max="255" name="bgp_multihop_ttl" value="{{.Config.BGP.MultihopTTL}}"><div class="form-text">1 for a directly connected eBGP peer.</div></div></div>
+        <div class="field-row"><label for="bgp-password" class="form-label">TCP MD5 password</label><div class="field-control"><input class="form-control" id="bgp-password" type="password" name="bgp_password" value="" autocomplete="new-password" placeholder="{{if .BGP.PasswordConfigured}}configured — blank keeps current{{else}}not configured{{end}}"><div class="form-check mt-2"><input class="form-check-input" id="bgp-password-clear" type="checkbox" name="bgp_password_clear" value="1"><label class="form-check-label" for="bgp-password-clear">Clear configured password</label></div></div></div>
+        <div class="field-row"><label for="bgp-require-established" class="form-label">Readiness</label><div class="field-control form-check"><input type="hidden" name="bgp_require_established" value="0"><input class="form-check-input" id="bgp-require-established" type="checkbox" name="bgp_require_established" value="1" {{if .Config.BGP.RequireEstablished}}checked{{end}}><label class="form-check-label" for="bgp-require-established">Treat prefixes as ready only while the peer is Established</label></div></div>
+      </section>
+      <section class="card section-gap" aria-labelledby="dns-settings-heading">
+        <h2 id="dns-settings-heading">DNS</h2>
+        <div class="field-row"><label for="local-record-ttl" class="form-label">Default local record TTL</label><div class="field-control"><input class="form-control" id="local-record-ttl" type="number" min="0" name="local_record_ttl" value="{{.Config.DefaultTTL}}"></div></div>
+        <div class="field-row"><label for="listener-freebind" class="form-label">Listener freebind</label><div class="field-control form-check"><input type="hidden" name="listener_freebind" value="0"><input class="form-check-input" id="listener-freebind" type="checkbox" name="listener_freebind" value="1" {{if .Config.ListenerFreeBind}}checked{{end}}><label class="form-check-label" for="listener-freebind">Bind addresses before they exist</label><div class="form-text">Uses Linux IP_FREEBIND/IPV6_FREEBIND. When disabled, unavailable addresses remain pending and are retried every 3 seconds.</div></div></div>
+      </section>
+    </div>
   </div>
+  <div class="d-flex justify-content-end mt-3"><button class="btn btn-primary" type="submit">Save settings</button></div>
+</form>
 
-  <div class="card">
-    <h2>Listen addresses</h2>
-    <form method="post" action="/listen/add">
-      <input type="hidden" name="return" value="/settings">
-      <input type="text" name="addr" placeholder="0.0.0.0:53 or [::]:53" required>
-      <p><button type="submit">Add listen address</button></p>
-    </form>
-    <table>
-      <tr><th>Configured address</th><th>Action</th></tr>
-      {{range .ListenAddrs}}<tr><td>{{.}}</td><td><form class="inline" method="post" action="/listen/delete"><input type="hidden" name="return" value="/settings"><input type="hidden" name="addr" value="{{.}}"><button type="submit">Delete</button></form></td></tr>{{else}}<tr><td colspan="2" class="muted">No listen addresses configured.</td></tr>{{end}}
-    </table>
-    <h3>Runtime listener state</h3>
-    <table>
-      <tr><th>Network</th><th>Address</th><th>State</th><th>FreeBind</th><th>Attempts / time</th><th>Last error</th></tr>
-      {{range .ListenerStates}}
-      <tr><td>{{.Net}}</td><td>{{.Addr}}</td><td><span class="badge {{.State}}">{{.State}}</span></td><td>{{.FreeBind}}</td><td>{{if eq .State "active"}}started: {{.StartedAt}}{{else}}attempts: {{.Attempts}}<br>last: {{.LastAttempt}}{{end}}</td><td class="error-text">{{if .LastError}}{{.LastError}}{{else}}<span class="muted">—</span>{{end}}</td></tr>
-      {{else}}<tr><td colspan="6" class="muted">No listener sockets configured.</td></tr>{{end}}
-    </table>
-  </div>
-</div>
+<section class="card section-gap" aria-labelledby="listeners-heading">
+  <h2 id="listeners-heading">DNS listen addresses</h2>
+  <details class="disclosure">
+    <summary class="btn btn-outline-primary btn-sm">Add listen address</summary>
+    <div class="disclosure-panel entry-form">
+      <form method="post" action="/listen/add">
+        <input type="hidden" name="return" value="/settings">
+        <div class="field-row"><label for="listen-address" class="form-label">Listen address</label><input class="form-control" id="listen-address" type="text" name="addr" placeholder="0.0.0.0:53 or [::]:53" required></div>
+        <button class="btn btn-primary" type="submit">Add listen address</button>
+      </form>
+    </div>
+  </details>
+  <div class="table-responsive"><table class="table table-sm">
+    <tr><th>Configured address</th><th>Action</th></tr>
+    {{range .ListenAddrs}}<tr><td>{{.}}</td><td><form class="inline" method="post" action="/listen/delete"><input type="hidden" name="return" value="/settings"><input type="hidden" name="addr" value="{{.}}"><button class="btn btn-sm btn-outline-danger" type="submit">Delete</button></form></td></tr>{{else}}<tr><td colspan="2" class="muted">No listen addresses configured.</td></tr>{{end}}
+  </table></div>
+  <h3>Runtime listener state</h3>
+  <div class="table-responsive"><table class="table table-sm">
+    <tr><th>Network</th><th>Address</th><th>State</th><th>FreeBind</th><th>Attempts / time</th><th>Last error</th></tr>
+    {{range .ListenerStates}}
+    <tr><td>{{.Net}}</td><td>{{.Addr}}</td><td><span class="badge {{.State}}">{{.State}}</span></td><td>{{.FreeBind}}</td><td>{{if eq .State "active"}}started: {{.StartedAt}}{{else}}attempts: {{.Attempts}}<br>last: {{.LastAttempt}}{{end}}</td><td class="error-text">{{if .LastError}}{{.LastError}}{{else}}<span class="muted">—</span>{{end}}</td></tr>
+    {{else}}<tr><td colspan="6" class="muted">No listener sockets configured.</td></tr>{{end}}
+  </table></div>
+</section>
 {{template "admin_footer" .}}
 {{end}}

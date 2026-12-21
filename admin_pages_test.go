@@ -16,6 +16,7 @@ func TestAdminReturnPath(t *testing.T) {
 	}{
 		{name: "known page", form: "return=%2Fupstreams", fallback: "/", want: "/upstreams"},
 		{name: "page query", form: "return=%2Fdns-records%3Fq%3Dads%26page%3D2", fallback: "/", want: "/dns-records?q=ads&page=2"},
+		{name: "special-domain query", form: "return=%2Fspecial-domains%3Fq%3Dgoogle%26page%3D2", fallback: "/", want: "/special-domains?q=google&page=2"},
 		{name: "statistics page", form: "return=%2Fstatistics", fallback: "/", want: "/statistics"},
 		{name: "missing", form: "", fallback: "/settings", want: "/settings"},
 		{name: "external URL rejected", form: "return=https%3A%2F%2Fexample.com", fallback: "/", want: "/"},
@@ -78,6 +79,7 @@ func TestDNSRecordsPageUsesFilePickerAndUnifiedSourceBlock(t *testing.T) {
 	html := out.String()
 	for _, expected := range []string{
 		`form="record-add-form">Add record`,
+		`<summary class="btn btn-outline-primary btn-sm">Add record</summary>`,
 		`id="record-import-file"`,
 		`document.getElementById('record-import-file').click()`,
 		`onchange="if (this.files.length) this.form.submit()"`,
@@ -91,7 +93,7 @@ func TestDNSRecordsPageUsesFilePickerAndUnifiedSourceBlock(t *testing.T) {
 		`/dns-records?q=db&amp;page=3`,
 		`<h2>External CSV sources</h2>`,
 		`<details class="reload-menu">`,
-		`<summary>Reload</summary>`,
+		`<summary class="btn btn-outline-secondary btn-sm">Reload</summary>`,
 		`action="/record/sources/refresh"`,
 		`Reload sources`,
 		`Reload config reuses the current in-memory source snapshot`,
