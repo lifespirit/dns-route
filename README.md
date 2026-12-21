@@ -110,3 +110,8 @@ With `lookup_cidr=1`, dns-route queries Team Cymru and uses a covering prefix wh
 ## License
 
 See [LICENSE](LICENSE).
+
+### Optional static policy routing
+
+See [policy routing configuration](docs/policy-routing.md) for static routes,
+policy rules, automatic recovery and safe migration from an existing script.

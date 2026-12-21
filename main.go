@@ -302,6 +302,10 @@ type RouteManager struct {
 
 type App struct {
 	db *sql.DB
+	policyMgr *policyManager
+	policyFile string
+	policyFileConfig policyConfig
+	policyDBMu sync.Mutex
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -561,6 +565,7 @@ func (a *App) context() context.Context {
 func main() {
 	dbPath := flag.String("db", "/var/lib/dns-route/config.db", "path to sqlite config db")
 	httpAddr := flag.String("http", "127.0.0.1:8080", "admin http listen addr")
+	policyPath := flag.String("policy-config", "", "optional JSON static routes and policy rules file")
 	flag.Parse()
 
 	db, err := sql.Open("sqlite", sqliteDSN(*dbPath))
@@ -602,6 +607,30 @@ func main() {
 			log.Printf("shutdown: %v", err)
 		}
 	}()
+	policy := policyConfig{}
+	if *policyPath != "" {
+		policy, err = loadPolicyConfig(*policyPath)
+		if err != nil {
+			log.Fatalf("load policy config: %v", err)
+		}
+		app.policyFile = *policyPath
+		app.policyFileConfig = policy
+	} else {
+		entries, err := readPolicyEntries(appCtx, db)
+		if err != nil { log.Fatalf("load SQLite routing configuration: %v", err) }
+		policy, err = policyConfigFromEntries(entries)
+		if err != nil { log.Fatalf("validate SQLite routing configuration: %v", err) }
+	}
+	manager := newPolicyManager(policy, linuxPolicyOps())
+	app.policyMgr = manager
+	if app.policyFile == "" {
+		manager.configMu = &app.policyDBMu
+		manager.refreshConfig = func() (policyConfig, error, error) {
+			return refreshPolicyDB(appCtx, db, manager.ops)
+		}
+	}
+	manager.reconcile()
+
 	app.syncUpstreamCircuits(cfg)
 	app.routeMgr, err = NewRouteManager(app, 8)
 	if err != nil {
@@ -612,6 +641,14 @@ func main() {
 		log.Printf("initial route backend reload failed: %v", err)
 	}
 	initialRouteCancel()
+	if app.policyMgr != nil {
+		app.policyMgr.syncBGP = func() error {
+			ctx, cancel := context.WithTimeout(appCtx, routeOperationTimeout)
+			defer cancel()
+			return app.routeMgr.syncPolicyBGP(ctx)
+		}
+		go app.policyMgr.run(appCtx)
+	}
 
 	logConfig("CONFIG", cfg)
 	rand.Seed(time.Now().UnixNano())
@@ -1037,11 +1074,37 @@ func (rm *RouteManager) ReloadBackends(ctx context.Context) error {
 	return rm.reloadBackendsLocked(ctx)
 }
 
+func (rm *RouteManager) syncPolicyBGP(ctx context.Context) error {
+	rm.backendMu.Lock()
+	defer rm.backendMu.Unlock()
+	return rm.syncPolicyBGPLocked(ctx)
+}
+
+func (rm *RouteManager) syncPolicyBGPLocked(ctx context.Context) error {
+	if rm.app == nil || rm.app.policyMgr == nil {
+		return nil
+	}
+	backend := rm.backendByName(BGPRouteBackendName)
+	if backend == nil {
+		return nil
+	}
+	policy, ok := backend.(interface {
+		SetStaticDesired(context.Context, []RouteIntent) error
+	})
+	if !ok {
+		return fmt.Errorf("BGP backend does not support static policy intent")
+	}
+	return policy.SetStaticDesired(ctx, rm.app.policyMgr.bgpRoutes())
+}
+
 func (rm *RouteManager) reloadBackendsLocked(ctx context.Context) error {
 	kernel := rm.backendByName(KernelRouteBackendName)
 	bgp := rm.backendByName(BGPRouteBackendName)
 	processed := make(map[string]struct{}, 2)
 	var errs []error
+	if err := rm.syncPolicyBGPLocked(ctx); err != nil {
+		errs = append(errs, err)
+	}
 
 	// Reuse the existing kernel snapshot reload as the source of truth for
 	// kernel+bgp. Startup and the manual route-reload action both execute this
@@ -1111,6 +1174,14 @@ func (rm *RouteManager) ReconfigureBackends(ctx context.Context, cfg *Config) er
 	}
 
 	rm.backends = newBackends
+	if transferredBGP {
+		if err := rm.syncPolicyBGPLocked(ctx); err != nil {
+			rm.backends = oldBackends
+			rm.backendMu.Unlock()
+			_ = closeRouteBackends(newBackends)
+			return err
+		}
+	}
 	if !transferredBGP {
 		if err := rm.reloadBackendsLocked(ctx); err != nil {
 			rm.backends = oldBackends
@@ -1308,6 +1379,9 @@ func (a *App) validateTemplates() error {
 			return fmt.Errorf("%s: %w", item.name, err)
 		}
 	}
+	if err := templates.ExecuteTemplate(io.Discard, "routing.html.tmpl", policyPageData{Title: "Routing", Path: "/routing"}); err != nil {
+		return fmt.Errorf("routing.html.tmpl: %w", err)
+	}
 	stats := a.statsSnapshot()
 	stats.Title = "Statistics"
 	stats.Path = "/statistics"
@@ -1494,7 +1568,7 @@ func initDB(db *sql.DB) error {
 	if err := ensureDNSRecordSourceModeColumn(db); err != nil {
 		return err
 	}
-	return nil
+	return initPolicyDB(db)
 }
 
 func readSettings(db *sql.DB) (map[string]string, error) {
@@ -2436,6 +2510,11 @@ func (a *App) startHTTP() error {
 	mux.HandleFunc("/upstreams", a.handleUpstreamsPage)
 	mux.HandleFunc("/special-domains", a.handleSpecialDomainsPage)
 	mux.HandleFunc("/dns-records", a.handleDNSRecordsPage)
+	mux.HandleFunc("/routing", a.handlePolicyPage)
+	mux.HandleFunc("/routing/save", a.handlePolicySave)
+	mux.HandleFunc("/routing/delete", a.handlePolicyDelete)
+	mux.HandleFunc("/routing/import", a.handlePolicyImport)
+	mux.HandleFunc("/routing/reconcile", a.handlePolicyReconcile)
 	mux.HandleFunc("/reload", a.handleReload)
 	mux.HandleFunc("/routes/reload", a.handleRoutesReload)
 	mux.HandleFunc("/routes/errors", a.handleRouteErrors)
@@ -2703,7 +2782,7 @@ func adminReturnPath(r *http.Request, fallback string) string {
 		return fallback
 	}
 	switch parsed.Path {
-	case "/", "/settings", "/upstreams", "/special-domains", "/dns-records", "/statistics":
+	case "/", "/settings", "/upstreams", "/special-domains", "/dns-records", "/statistics", "/routing":
 		if parsed.RawQuery != "" {
 			return parsed.Path + "?" + parsed.RawQuery
 		}
@@ -4631,6 +4710,18 @@ func (a *App) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	}
 	counter := func(name string, v uint64, help string) {
 		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s counter\n%s %d\n", name, help, name, name, v)
+	}
+	if a.policyMgr != nil {
+		p := a.policyMgr.metricsSnapshot()
+		gauge("dns_route_static_routes_configured", p.routesConfigured, "configured static routes")
+		gauge("dns_route_static_routes_active", p.routesActive, "static routes verified or installed in last reconciliation")
+		gauge("dns_route_static_routes_pending", p.routesConfigured-p.routesActive, "static routes pending in last reconciliation")
+		counter("dns_route_static_routes_restored_total", p.routesRestored, "previously ready static routes repaired by policy manager")
+		gauge("dns_route_policy_rules_configured", p.rulesConfigured, "configured policy rules")
+		gauge("dns_route_policy_rules_active", p.rulesActive, "policy rules verified or installed in last reconciliation")
+		gauge("dns_route_policy_rules_pending", p.rulesConfigured-p.rulesActive, "policy rules pending in last reconciliation")
+		counter("dns_route_policy_rules_restored_total", p.rulesRestored, "previously ready policy rules repaired by policy manager")
+		counter("dns_route_policy_reconcile_errors_total", p.errors, "failed policy object reconciliation attempts")
 	}
 	gauge("dns_route_uptime_seconds", int64(time.Since(a.startedAt).Seconds()), "process uptime in seconds")
 	gauge("dns_route_cache_entries", s.CacheEntries, "number of cache entries")
