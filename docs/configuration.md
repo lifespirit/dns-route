@@ -54,7 +54,7 @@ Settings are stored in the `settings(key, value)` table. Boolean values accept `
 
 #### `kernel`
 
-Routes are installed in the selected Linux route table with `netlink.RouteReplace`.
+Routes are installed in the selected Linux route table with `netlink.RouteAdd`.
 
 - IPv4 requires `wg_interface` and `wg_gateway_v4`.
 - IPv6 requires `wg_interface`; `wg_gateway_v6` is optional.
@@ -309,7 +309,7 @@ Important metric groups include:
 
 Each pattern has exactly one routing type (`route` or `ipset`) and an optional target. Empty targets inherit the corresponding global setting. Existing rows remain `route`; the previous `route_table` key is migrated to `default_route_table`.
 
-- `route`: use the default or the explicit Linux table number (0 means main/254), with the existing globally configured gateways and interface. In kernel+bgp mode the union of configured kernel tables is mirrored to BGP; in BGP-only mode the local table is not applicable.
+- `route`: use the default or the explicit Linux table number (0 means main/254), with the existing globally configured gateways and interface. In kernel+bgp mode the default-table DNS snapshot and DNS-owned routes (protocol 197) from additional tables are mirrored to BGP. Policy routes (protocol 196) are excluded and their announcements remain controlled by announce_bgp; in BGP-only mode the local table is not applicable.
 - `ipset`: use the default or explicit IPSet base name. IPv4 uses the base unchanged, IPv6 uses the base plus `6`. Base names are limited to 30 characters. An empty default is allowed if every IPSet rule has an explicit target.
 - Configured hash:ip sets with timeouts are created on startup/config reload and retried every five seconds when unavailable. Existing compatible sets are preserved. Addresses are inserted before DNS answers via Netlink with the DNS remaining TTL.
 - iptables, fwmark, policy rules and zapret2 are external to dns-route. IPSet actions never create kernel or BGP routes. Old kernel routes are not automatically removed when changing a policy, because other domains may share them; remove conflicting routes manually.
@@ -323,3 +323,5 @@ googlevideo.com,ipset,zapret
 example.com,route,202
 other.example
 ```
+
+DNS routes use exclusive RouteAdd, preventing replacement of static policy or foreign routes. Exact collisions in additional tables fail without changing the existing route.

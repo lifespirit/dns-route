@@ -73,7 +73,7 @@ func TestRouteTablesAreIndependent(t *testing.T) {
 		listRoutes:func(table int)([]netlink.Route,error){ return installed[table],nil },
 		replaceRoute:func(cfg *Config,prefix netip.Prefix) error {
 			table := effectiveRouteTable(cfg.RouteTable)
-			installed[table] = append(installed[table], netlink.Route{Dst:mustIPNet(t,prefix.String()),Table:table})
+			installed[table] = append(installed[table], netlink.Route{Dst:mustIPNet(t,prefix.String()),Table:table, Protocol:dnsRouteProtocol})
 			return nil
 		},
 	}
@@ -115,4 +115,50 @@ func TestIPSetRetryAndDNSAnswer(t *testing.T) {
 	if err:= app.applyIPSetAnswer("youtube.com",dns.TypeA,answer,cfg); err!=nil { t.Fatal(err) }
 	if addedName!="zapret" || addedTTL!=37 { t.Fatalf("add to %s ttl %d",addedName,addedTTL) }
 	if ips:=app.routeIPsFromAnswers("youtube.com",dns.TypeA,answer,cfg); len(ips)!=0 { t.Fatalf("ipset domain unexpectedly routed: %v",ips) }
+}
+
+func TestPolicyRoutesExcludedFromMultipleDNSTables(t *testing.T) {
+	cfg := &Config{RouteTable:101, DomainPolicies:map[string]DomainPolicy{
+		"example.com": {Type:domainRoute,Target:"202"},
+	}}
+	app := &App{cfg:cfg}
+	backend := NewKernelRouteBackendForConfig(app,cfg)
+	// Both tables contain static policy routes. Additional table also
+	// contains an unrelated foreign route that must not be sent to BGP.
+	ops := kernelRouteOperations{
+		listRoutes:func(table int)([]netlink.Route,error) {
+			return []netlink.Route{
+				{Dst:mustIPNet(t,"192.0.2.0/24"),Table:table,Protocol:policyRouteProtocol},
+				{Dst:mustIPNet(t,"198.51.100.10/32"),Table:table,Protocol:dnsRouteProtocol},
+				{Dst:mustIPNet(t,"203.0.113.0/24"),Table:table,Protocol:unix.RTPROT_STATIC},
+			},nil
+		},
+		replaceRoute:func(*Config,netip.Prefix) error { return fmt.Errorf("EEXIST: foreign or policy route") },
+	}
+	backend.ops = ops
+	backend.extra[202].ops = ops
+	if err := backend.Reload(context.Background()); err != nil { t.Fatal(err) }
+	static := netip.MustParseAddr("192.0.2.1")
+	foreign := netip.MustParseAddr("203.0.113.1")
+	if backend.CoversAddressInTable(static,101) || backend.CoversAddressInTable(static,202) { t.Fatal("policy route treated as DNS-owned") }
+	if backend.CoversAddressInTable(foreign,202) { t.Fatal("foreign route treated as DNS-owned in extra table") }
+	if !backend.CoversAddressInTable(foreign,101) { t.Fatal("default table legacy snapshot changed") }
+	if len(backend.SnapshotRoutes())!=3 { t.Fatalf("BGP snapshot=%v",backend.SnapshotRoutes()) }
+	// Exact collision must remain a failed DNS operation and never become
+	// a successful dynamic BGP intent.
+	intent := RouteIntent{IP:static,Prefix:netip.MustParsePrefix("192.0.2.0/24"),Table:202}
+	result,err := backend.EnsureExact(context.Background(),intent)
+	if err==nil||result.Ready { t.Fatalf("policy collision accepted: %+v %v",result,err) }
+}
+
+func TestDomainMigrationPreservesPolicyEntries(t *testing.T) {
+	ctx := context.Background()
+	db := newPolicyTestDB(t)
+	route := policyEntry{Kind:"route",Enabled:true,Route:policyStaticRoute{Destination:"192.0.2.0/24",Table:100,Device:"wg0",AnnounceBGP:true}}
+	if err:=savePolicyEntry(ctx,db,route,false);err!=nil { t.Fatal(err) }
+	if _,err:=db.Exec("INSERT INTO settings(key,value) VALUES('route_table','101')");err!=nil {t.Fatal(err)}
+	if err:=migrateDomainPolicies(db);err!=nil { t.Fatal(err) }
+	if err:=initDB(db);err!=nil { t.Fatal(err) }
+	entries,err:=readPolicyEntries(ctx,db)
+	if err!=nil||len(entries)!=1||!entries[0].Route.AnnounceBGP { t.Fatalf("policy entries changed: %+v %v",entries,err) }
 }

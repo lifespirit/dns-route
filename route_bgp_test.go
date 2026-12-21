@@ -227,3 +227,46 @@ func TestBGPBackendStatusReportsRuntimeState(t *testing.T) {
 		t.Fatalf("prefix counts = %+v", status)
 	}
 }
+
+func TestBGPStaticPolicyOwnership(t *testing.T) {
+	ctx := context.Background()
+	speaker := &fakeBGPSpeaker{established: true}
+	backend, err := NewBGPRouteBackend(speaker, false, true, true)
+	if err != nil { t.Fatal(err) }
+	dynamic := bgpTestRoute("198.51.100.0/24", "198.51.100.1")
+	static := bgpTestRoute("192.0.2.0/24", "192.0.2.1")
+	v6 := bgpTestRoute("2001:db8::/32", "2001:db8::")
+	if err := backend.ReplaceDesired(ctx, []RouteIntent{dynamic}); err != nil { t.Fatal(err) }
+	if err := backend.SetStaticDesired(ctx, []RouteIntent{static, v6}); err != nil { t.Fatal(err) }
+	if backend.DesiredSize() != 3 || backend.SnapshotSize() != 3 { t.Fatal("missing policy prefixes") }
+	n := len(speaker.announced)
+	if err := backend.SetStaticDesired(ctx, []RouteIntent{static, v6}); err != nil { t.Fatal(err) }
+	if len(speaker.announced) != n { t.Fatal("unchanged static routes replayed") }
+	if err := backend.ReplaceDesired(ctx, []RouteIntent{dynamic, static}); err != nil { t.Fatal(err) }
+	if len(speaker.withdrawn) != 0 { t.Fatal("DNS reload withdrew static prefix") }
+	if len(backend.DesiredRoutes()) != 2 { t.Fatal("static-only prefix leaked into dynamic transfer") }
+	if err := backend.SetStaticDesired(ctx, nil); err != nil { t.Fatal(err) }
+	if len(speaker.withdrawn) != 1 || speaker.withdrawn[0] != v6.Prefix { t.Fatalf("withdrawn: %v", speaker.withdrawn) }
+	if backend.SnapshotSize() != 2 { t.Fatal("shared DNS prefix lost") }
+	if err := backend.ReplaceDesired(ctx, []RouteIntent{dynamic}); err != nil { t.Fatal(err) }
+	if backend.SnapshotSize() != 1 { t.Fatal("retired shared prefix not withdrawn") }
+}
+
+func TestBGPStaticPolicyRetriesAndDisabledFamily(t *testing.T) {
+	ctx := context.Background()
+	speaker := &fakeBGPSpeaker{announceErr: errors.New("temporary")}
+	backend, err := NewBGPRouteBackend(speaker, false, true, false)
+	if err != nil { t.Fatal(err) }
+	v4 := bgpTestRoute("192.0.2.0/24", "192.0.2.1")
+	v6 := bgpTestRoute("2001:db8::/32", "2001:db8::")
+	if err := backend.SetStaticDesired(ctx, []RouteIntent{v4, v6}); err == nil { t.Fatal("expected announce error") }
+	if backend.DesiredSize() != 1 || backend.SnapshotSize() != 0 { t.Fatal("incorrect failed state") }
+	speaker.announceErr = nil
+	if err := backend.SetStaticDesired(ctx, []RouteIntent{v4, v6}); err != nil { t.Fatal(err) }
+	if backend.SnapshotSize() != 1 { t.Fatal("retry failed") }
+	speaker.withdrawErr = errors.New("temporary")
+	if err := backend.SetStaticDesired(ctx, nil); err == nil { t.Fatal("expected withdraw error") }
+	speaker.withdrawErr = nil
+	if err := backend.SetStaticDesired(ctx, nil); err != nil { t.Fatal(err) }
+	if backend.SnapshotSize() != 0 { t.Fatal("withdraw retry failed") }
+}

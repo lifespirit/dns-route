@@ -1,0 +1,71 @@
+{{define "policy_route_form"}}
+<form method="post" action="/routing/save">
+  <input type="hidden" name="kind" value="route"><input type="hidden" name="id" value="{{.ID}}">
+  <table>
+    <tr><td>Destination CIDR</td><td><input type="text" name="destination" value="{{.Route.Destination}}" placeholder="192.0.2.0/24 or ::/0" required></td></tr>
+    <tr><td>Table</td><td><input type="number" min="1" name="table" value="{{.Route.Table}}" required></td></tr>
+    <tr><td>Interface</td><td><input type="text" name="device" value="{{.Route.Device}}" placeholder="wg0" required></td></tr>
+    <tr><td>Gateway</td><td><input type="text" name="gateway" value="{{.Route.Gateway}}"></td></tr>
+    <tr><td>Preferred source</td><td><input type="text" name="source" value="{{.Route.Source}}"></td></tr>
+    <tr><td>Metric</td><td><input type="number" min="0" name="metric" value="{{.Route.Metric}}"></td></tr>
+    <tr><td>Scope</td><td><select name="scope"><option value="" {{if eq .Route.Scope ""}}selected{{end}}>auto</option><option value="link" {{if eq .Route.Scope "link"}}selected{{end}}>link</option><option value="global" {{if eq .Route.Scope "global"}}selected{{end}}>global</option></select></td></tr>
+  </table>
+  <p><label><input type="checkbox" name="enabled" value="1" {{if .Enabled}}checked{{end}}> Enabled</label>
+  <label><input type="checkbox" name="announce_bgp" value="1" {{if .Route.AnnounceBGP}}checked{{end}}> Announce BGP</label></p>
+  <button type="submit">{{if .ID}}Save route{{else}}Add route{{end}}</button>
+</form>
+{{end}}
+{{define "policy_rule_form"}}
+<form method="post" action="/routing/save">
+  <input type="hidden" name="kind" value="rule"><input type="hidden" name="id" value="{{.ID}}">
+  <table>
+    <tr><td>Family</td><td><select name="family"><option value="4" {{if eq .Rule.Family 4}}selected{{end}}>IPv4</option><option value="6" {{if eq .Rule.Family 6}}selected{{end}}>IPv6</option></select></td></tr>
+    <tr><td>Priority</td><td><input type="number" min="1" name="priority" value="{{.Rule.Priority}}" required></td></tr>
+    <tr><td>Table</td><td><input type="number" min="1" name="table" value="{{.Rule.Table}}" required></td></tr>
+    <tr><td>Source CIDR</td><td><input type="text" name="source" value="{{.Rule.Source}}" placeholder="all"></td></tr>
+    <tr><td>Destination CIDR</td><td><input type="text" name="destination" value="{{.Rule.Destination}}" placeholder="all"></td></tr>
+    <tr><td>Firewall mark</td><td><input type="text" name="mark" value="{{.MarkText}}" placeholder="0x300"></td></tr>
+    <tr><td>Mark mask</td><td><input type="text" name="mask" value="{{.MaskText}}" placeholder="0xffffffff"></td></tr>
+    <tr><td>Incoming interface</td><td><input type="text" name="iif" value="{{.Rule.IIF}}"></td></tr>
+    <tr><td>Outgoing interface</td><td><input type="text" name="oif" value="{{.Rule.OIF}}"></td></tr>
+  </table>
+  <p><label><input type="checkbox" name="enabled" value="1" {{if .Enabled}}checked{{end}}> Enabled</label></p>
+  <button type="submit">{{if .ID}}Save rule{{else}}Add rule{{end}}</button>
+</form>
+{{end}}
+{{define "routing.html.tmpl"}}
+{{template "admin_header" .}}
+<div class="card">
+  <h2>Routing</h2>
+  {{if .ReadOnly}}<p>Configuration source: JSON file (read-only). Remove -policy-config to use SQLite.</p>{{else}}<p>Configuration source: SQLite. Changes are applied asynchronously, without restarting DNS.</p>{{end}}
+  <p class="muted">Only managed kernel entries are removed on disable or delete. Matching foreign entries are retained. BGP uses the global peer settings.</p>
+  {{if .Retired}}<p class="error-text">{{.Retired}} retired entries awaiting cleanup. Refresh this page to see current state.</p>{{end}}
+</div>
+<div class="card section-gap">
+  <h2>Static routes</h2>
+  {{if not .ReadOnly}}<details><summary>Add static route</summary>{{template "policy_route_form" .NewRoute}}</details>{{end}}
+  <table>
+    <tr><th>Destination</th><th>Table</th><th>Interface</th><th>Gateway / source</th><th>Metric / scope</th><th>Announce BGP</th><th>State</th>{{if not .ReadOnly}}<th>Actions</th>{{end}}</tr>
+    {{range .Routes}}
+    <tr><td>{{.Route.Destination}}</td><td>{{.Route.Table}}</td><td>{{.Route.Device}}</td><td>{{.Route.Gateway}}<br><small>{{.Route.Source}}</small></td><td>{{.Route.Metric}} / {{if .Route.Scope}}{{.Route.Scope}}{{else}}auto{{end}}</td><td>{{if .Route.AnnounceBGP}}Yes{{else}}No{{end}}</td><td><span class="badge {{.Status}}">{{.Status}}</span>{{if .Error}}<div class="error-text">{{.Error}}</div>{{end}}</td>
+    {{if not $.ReadOnly}}<td><details><summary>Edit</summary>{{template "policy_route_form" .}}</details><form method="post" action="/routing/delete" onsubmit="return confirm('Delete this route?')"><input type="hidden" name="id" value="{{.ID}}"><button>Delete</button></form></td>{{end}}</tr>
+    {{else}}<tr><td colspan="8" class="muted">No static routes configured.</td></tr>{{end}}
+  </table>
+</div>
+<div class="card section-gap">
+  <h2>IP rules</h2>
+  {{if not .ReadOnly}}<details><summary>Add IP rule</summary>{{template "policy_rule_form" .NewRule}}</details>{{end}}
+  <table>
+    <tr><th>Family</th><th>Priority</th><th>Source / destination</th><th>Mark / mask</th><th>IIF / OIF</th><th>Table</th><th>State</th>{{if not .ReadOnly}}<th>Actions</th>{{end}}</tr>
+    {{range .Rules}}
+    <tr><td>IPv{{.Rule.Family}}</td><td>{{.Rule.Priority}}</td><td>{{if .Rule.Source}}{{.Rule.Source}}{{else}}all{{end}} / {{if .Rule.Destination}}{{.Rule.Destination}}{{else}}all{{end}}</td><td>{{.MarkText}} / {{.MaskText}}</td><td>{{.Rule.IIF}} / {{.Rule.OIF}}</td><td>{{.Rule.Table}}</td><td><span class="badge {{.Status}}">{{.Status}}</span>{{if .Error}}<div class="error-text">{{.Error}}</div>{{end}}</td>
+    {{if not $.ReadOnly}}<td><details><summary>Edit</summary>{{template "policy_rule_form" .}}</details><form method="post" action="/routing/delete" onsubmit="return confirm('Delete this rule?')"><input type="hidden" name="id" value="{{.ID}}"><button>Delete</button></form></td>{{end}}</tr>
+    {{else}}<tr><td colspan="8" class="muted">No IP rules configured.</td></tr>{{end}}
+  </table>
+</div>
+{{if not .ReadOnly}}
+<div class="card section-gap"><h2>Import JSON configuration</h2><p>Append routes and rules from the policy JSON format. Duplicate enabled entries are rejected atomically.</p>
+<form method="post" action="/routing/import"><textarea name="config" rows="8" style="width:100%;font-family:monospace" required placeholder='{"routes":[],"rules":[]}'></textarea><p><button>Import</button></p></form></div>
+{{end}}
+{{template "admin_footer" .}}
+{{end}}

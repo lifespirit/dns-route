@@ -13,6 +13,10 @@ import (
 	"github.com/vishvananda/netlink"
 )
 
+// Distinct from policyRouteProtocol (196). Never let the policy manager adopt
+// dynamic DNS-created routes as its own static routes.
+const dnsRouteProtocol netlink.RouteProtocol = 197
+
 type kernelRouteOperations struct {
 	listRoutes   func(table int) ([]netlink.Route, error)
 	replaceRoute func(cfg *Config, prefix netip.Prefix) error
@@ -26,6 +30,7 @@ type KernelRouteBackend struct {
 	snapshotMu sync.RWMutex
 	snapshot   []netip.Prefix
 	extra map[int]*KernelRouteBackend
+	dnsOnly bool // extra tables may contain unrelated routes; only mirror DNS-owned entries
 }
 
 func NewKernelRouteBackend(app *App) *KernelRouteBackend {
@@ -48,7 +53,7 @@ func NewKernelRouteBackendForConfig(app *App, cfg *Config) *KernelRouteBackend {
 			childCfg := *cfg
 			childCfg.RouteTable = table
 			if backend.extra == nil { backend.extra = make(map[int]*KernelRouteBackend) }
-			backend.extra[table] = &KernelRouteBackend{app: app, cfg: &childCfg, ops: backend.ops}
+			backend.extra[table] = &KernelRouteBackend{app: app, cfg: &childCfg, ops: backend.ops, dnsOnly: true}
 		}
 	}
 	return backend
@@ -105,7 +110,7 @@ func (b *KernelRouteBackend) Reload(ctx context.Context) error {
 	}
 	prefixes := make([]netip.Prefix, 0, len(routes))
 	for _, route := range routes {
-		if route.Dst == nil {
+		if route.Dst == nil || route.Protocol == policyRouteProtocol || (b.dnsOnly && route.Protocol != dnsRouteProtocol) {
 			continue
 		}
 		prefix, parseErr := netip.ParsePrefix(route.Dst.String())
@@ -238,7 +243,7 @@ func (b *KernelRouteBackend) ensure(ctx context.Context, route RouteIntent, exac
 		return ApplyResult{Ready: true}, nil
 	}
 
-	// Refresh from the kernel immediately before RouteReplace. The in-memory
+	// Refresh from the kernel immediately before RouteAdd. The in-memory
 	// snapshot may not yet contain a route installed by another process. If the
 	// required prefix is already present, no routing change is required and
 	// existing conntrack state must be left untouched.
@@ -261,7 +266,7 @@ func (b *KernelRouteBackend) ensure(ctx context.Context, route RouteIntent, exac
 		recovered := reloadErr == nil && present(route.Prefix)
 		b.app.recordRouteAddErrorForConfig(b.cfg, route.IP.String(), route.Prefix.String(), err, reloadErr, recovered)
 		if recovered {
-			// The route appeared without a successful RouteReplace from this
+			// The route appeared without a successful RouteAdd from this
 			// operation. Do not disturb existing conntrack entries.
 			return ApplyResult{Ready: true}, nil
 		}
@@ -270,7 +275,7 @@ func (b *KernelRouteBackend) ensure(ctx context.Context, route RouteIntent, exac
 
 	atomic.AddUint64(&b.app.routeAdds, 1)
 	b.addPrefixToSnapshot(route.Prefix)
-	// Changed is intentionally conservative. A successful RouteReplace after a
+	// Changed is intentionally conservative. A successful RouteAdd after a
 	// failed live precheck is ready, but cannot safely trigger conntrack reset.
 	return ApplyResult{Changed: routeAbsentConfirmed, Ready: true}, nil
 }
@@ -300,15 +305,18 @@ func replaceKernelRoute(cfg *Config, prefix netip.Prefix) error {
 		return fmt.Errorf("lookup interface %q for route %s: %w", cfg.WGInterface, prefix, err)
 	}
 	table := effectiveRouteTable(cfg.RouteTable)
-	route := netlink.Route{LinkIndex: link.Attrs().Index, Dst: dst, Table: table}
+	route := netlink.Route{LinkIndex: link.Attrs().Index, Dst: dst, Table: table, Protocol: dnsRouteProtocol}
 	if gateway, ok, err := routeGatewayForCIDR(cfg, dst); err != nil {
 		return fmt.Errorf("select gateway for route %s table %d dev %s: %w", prefix, table, cfg.WGInterface, err)
 	} else if ok {
 		route.Gw = gateway
 	}
-	if err := netlink.RouteReplace(&route); err != nil {
+	// Exclusive creation: a policy-owned or foreign route may have appeared
+	// after the snapshot. Never replace such a route. The caller rechecks
+	// the snapshot after EEXIST and accepts a concurrently added DNS route.
+	if err := netlink.RouteAdd(&route); err != nil {
 		return fmt.Errorf(
-			"netlink RouteReplace dst=%s table=%d dev=%s(index=%d) gw=%s: %w",
+			"netlink RouteAdd dst=%s table=%d dev=%s(index=%d) gw=%s: %w",
 			prefix, table, cfg.WGInterface, link.Attrs().Index, routeGatewayString(route.Gw), err,
 		)
 	}

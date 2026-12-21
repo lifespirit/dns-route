@@ -1,0 +1,24 @@
+name: Policy routing CI
+on:
+  push:
+    branches: ['feature/policy-routing']
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Resolve inherited GoBGP dependency metadata
+        run: |
+          go mod tidy
+          git diff -- go.mod go.sum
+      - run: go test ./...
+      - run: go test -race ./...
+      - run: go test -c -o /tmp/dns-route-policy.test
+      - run: sudo unshare --net env DNS_ROUTE_POLICY_NETNS_TEST=1 /tmp/dns-route-policy.test -test.run '^TestPolicyNetNS(Restore|SQLite)$' -test.v
