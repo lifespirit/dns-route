@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"net"
 	"os"
 	"testing"
 	"time"
@@ -26,6 +27,7 @@ func TestPolicyNetNSRestore(t *testing.T) {
 	if self == init {
 		t.Fatal("refusing to alter the initial network namespace")
 	}
+	t.Run("IPSet", TestPolicyNetNSIPSet)
 	link, err := netlink.LinkByName("lo")
 	if err != nil {
 		t.Fatal(err)
@@ -98,4 +100,35 @@ func TestPolicyNetNSRestore(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	t.Fatal("deleted route and rule were not restored within 12 seconds")
+}
+
+// Exercise real ipset Netlink creation, TTL insertion and recovery in the
+// same isolated network namespace as the existing static-policy tests.
+func TestPolicyNetNSIPSet(t *testing.T) {
+	if os.Getenv("DNS_ROUTE_POLICY_NETNS_TEST") != "1" {
+		t.Skip("requires isolated network namespace")
+	}
+	self, err := os.Readlink("/proc/self/ns/net")
+	if err != nil { t.Fatal(err) }
+	init, err := os.Readlink("/proc/1/ns/net")
+	if err != nil { t.Fatal(err) }
+	if self == init { t.Fatal("refusing to alter the initial network namespace") }
+	m := NewIPSetManager()
+	cfg := &Config{DefaultIPSet:"dnsroute_test"}
+	defer netlink.IpsetDestroy("dnsroute_test")
+	defer netlink.IpsetDestroy("dnsroute_test6")
+	m.reconcile(cfg)
+	for _, entry := range []struct{name,address string}{
+		{"dnsroute_test","192.0.2.10"},
+		{"dnsroute_test6","2001:db8::10"},
+	} {
+		ip := net.ParseIP(entry.address)
+		if err := m.Add(cfg.DefaultIPSet,ip,37); err != nil { t.Fatal(err) }
+		ok,err := netlink.IpsetTest(entry.name,&netlink.IPSetEntry{IP:ip})
+		if err != nil || !ok { t.Fatalf("ipset %s address %s test=%t error=%v",entry.name,entry.address,ok,err) }
+	}
+	if err := netlink.IpsetDestroy("dnsroute_test"); err != nil { t.Fatal(err) }
+	if err := m.Add(cfg.DefaultIPSet,net.ParseIP("192.0.2.20"),37); err != nil { t.Fatalf("recreate after deletion: %v",err) }
+	ok,err := netlink.IpsetTest("dnsroute_test",&netlink.IPSetEntry{IP:net.ParseIP("192.0.2.20")})
+	if err != nil || !ok { t.Fatalf("recreated ipset test=%t error=%v",ok,err) }
 }

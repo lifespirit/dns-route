@@ -169,3 +169,5 @@ reused during migration are not deleted. Failed cleanup is retried and visible
 as retired entries. Neither mode deletes configured routes on process shutdown.
 Keep the admin listener restricted to trusted administrators; it can change
 host routing, including default routes and BGP advertisements.
+
+Dynamic DNS routes use reserved protocol 197 and exclusive RouteAdd. Policy routes tagged 196 are excluded from all DNS-route table snapshots, including per-domain overrides. Additional DNS route tables mirror only protocol-197 routes to BGP; static BGP remains independently controlled by announce_bgp. Static gateway/default routes may coexist with more-specific DNS routes in the same table, but avoid exact-prefix collisions.

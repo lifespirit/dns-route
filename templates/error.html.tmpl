@@ -4,24 +4,19 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>dns-route error</title>
-<style>
-:root { color-scheme: light dark; }
-body { font-family: system-ui, sans-serif; margin: 24px; }
-.card { border: 1px solid #8886; padding: 16px; border-radius: 10px; max-width: 900px; }
-pre { background: #8882; padding: 12px; border-radius: 6px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
-.actions { margin-top: 16px; display: flex; flex-wrap: wrap; gap: 8px; }
-button { padding: 7px 11px; cursor: pointer; }
-</style>
+{{template "admin_styles" .}}
 </head>
 <body>
-<div class="card">
-  <h1>Operation failed</h1>
-  <pre>{{.Error}}</pre>
-  <div class="actions">
-    <button type="button" onclick="history.back()">Back</button>
-    <button type="button" onclick="location.href='/'">Home</button>
-    <button type="button" onclick="location.href='/statistics'">Statistics</button>
+<main class="admin-container">
+  <div class="card mx-auto" style="max-width: 56rem">
+    <h1 class="h4">Operation failed</h1>
+    <pre class="alert alert-danger text-wrap" style="white-space: pre-wrap; overflow-wrap: anywhere">{{.Error}}</pre>
+    <div class="actions">
+      <button class="btn btn-primary" type="button" onclick="history.back()">Back</button>
+      <a class="btn btn-outline-secondary" href="/">Home</a>
+      <a class="btn btn-outline-secondary" href="/statistics">Statistics</a>
+    </div>
   </div>
-</div>
+</main>
 </body>
 </html>

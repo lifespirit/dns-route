@@ -1,36 +1,36 @@
 {{define "policy_route_form"}}
 <form method="post" action="/routing/save">
   <input type="hidden" name="kind" value="route"><input type="hidden" name="id" value="{{.ID}}">
-  <table>
-    <tr><td>Destination CIDR</td><td><input type="text" name="destination" value="{{.Route.Destination}}" placeholder="192.0.2.0/24 or ::/0" required></td></tr>
-    <tr><td>Table</td><td><input type="number" min="1" name="table" value="{{.Route.Table}}" required></td></tr>
-    <tr><td>Interface</td><td><input type="text" name="device" value="{{.Route.Device}}" placeholder="wg0" required></td></tr>
-    <tr><td>Gateway</td><td><input type="text" name="gateway" value="{{.Route.Gateway}}"></td></tr>
-    <tr><td>Preferred source</td><td><input type="text" name="source" value="{{.Route.Source}}"></td></tr>
-    <tr><td>Metric</td><td><input type="number" min="0" name="metric" value="{{.Route.Metric}}"></td></tr>
-    <tr><td>Scope</td><td><select name="scope"><option value="" {{if eq .Route.Scope ""}}selected{{end}}>auto</option><option value="link" {{if eq .Route.Scope "link"}}selected{{end}}>link</option><option value="global" {{if eq .Route.Scope "global"}}selected{{end}}>global</option></select></td></tr>
-  </table>
-  <p><label><input type="checkbox" name="enabled" value="1" {{if .Enabled}}checked{{end}}> Enabled</label>
-  <label><input type="checkbox" name="announce_bgp" value="1" {{if .Route.AnnounceBGP}}checked{{end}}> Announce BGP</label></p>
-  <button type="submit">{{if .ID}}Save route{{else}}Add route{{end}}</button>
+
+    <div class="field-row"><label class="form-label" for="route-{{.ID}}-destination">Destination CIDR</label><div class="field-control"><input class="form-control" id="route-{{.ID}}-destination" type="text" name="destination" value="{{.Route.Destination}}" placeholder="192.0.2.0/24 or ::/0" required></div></div>
+    <div class="field-row"><label class="form-label" for="route-{{.ID}}-table">Table</label><div class="field-control"><input class="form-control" id="route-{{.ID}}-table" type="number" min="1" name="table" value="{{.Route.Table}}" required></div></div>
+    <div class="field-row"><label class="form-label" for="route-{{.ID}}-device">Interface</label><div class="field-control"><input class="form-control" id="route-{{.ID}}-device" type="text" name="device" value="{{.Route.Device}}" placeholder="wg0" required></div></div>
+    <div class="field-row"><label class="form-label" for="route-{{.ID}}-gateway">Gateway</label><div class="field-control"><input class="form-control" id="route-{{.ID}}-gateway" type="text" name="gateway" value="{{.Route.Gateway}}"></div></div>
+    <div class="field-row"><label class="form-label" for="route-{{.ID}}-source">Preferred source</label><div class="field-control"><input class="form-control" id="route-{{.ID}}-source" type="text" name="source" value="{{.Route.Source}}"></div></div>
+    <div class="field-row"><label class="form-label" for="route-{{.ID}}-metric">Metric</label><div class="field-control"><input class="form-control" id="route-{{.ID}}-metric" type="number" min="0" name="metric" value="{{.Route.Metric}}"></div></div>
+    <div class="field-row"><label class="form-label" for="route-{{.ID}}-scope">Scope</label><div class="field-control"><select class="form-select" id="route-{{.ID}}-scope" name="scope"><option value="" {{if eq .Route.Scope ""}}selected{{end}}>auto</option><option value="link" {{if eq .Route.Scope "link"}}selected{{end}}>link</option><option value="global" {{if eq .Route.Scope "global"}}selected{{end}}>global</option></select></div></div>
+
+  <div class="mb-3"><label class="form-check-label d-inline-flex align-items-center gap-2 me-3"><input class="form-check-input m-0" type="checkbox" name="enabled" value="1" {{if .Enabled}}checked{{end}}> Enabled</label>
+  <label class="form-check-label d-inline-flex align-items-center gap-2 me-3"><input class="form-check-input m-0" type="checkbox" name="announce_bgp" value="1" {{if .Route.AnnounceBGP}}checked{{end}}> Announce BGP</label></div>
+  <button class="btn btn-primary" type="submit">{{if .ID}}Save route{{else}}Add route{{end}}</button>
 </form>
 {{end}}
 {{define "policy_rule_form"}}
 <form method="post" action="/routing/save">
   <input type="hidden" name="kind" value="rule"><input type="hidden" name="id" value="{{.ID}}">
-  <table>
-    <tr><td>Family</td><td><select name="family"><option value="4" {{if eq .Rule.Family 4}}selected{{end}}>IPv4</option><option value="6" {{if eq .Rule.Family 6}}selected{{end}}>IPv6</option></select></td></tr>
-    <tr><td>Priority</td><td><input type="number" min="1" name="priority" value="{{.Rule.Priority}}" required></td></tr>
-    <tr><td>Table</td><td><input type="number" min="1" name="table" value="{{.Rule.Table}}" required></td></tr>
-    <tr><td>Source CIDR</td><td><input type="text" name="source" value="{{.Rule.Source}}" placeholder="all"></td></tr>
-    <tr><td>Destination CIDR</td><td><input type="text" name="destination" value="{{.Rule.Destination}}" placeholder="all"></td></tr>
-    <tr><td>Firewall mark</td><td><input type="text" name="mark" value="{{.MarkText}}" placeholder="0x300"></td></tr>
-    <tr><td>Mark mask</td><td><input type="text" name="mask" value="{{.MaskText}}" placeholder="0xffffffff"></td></tr>
-    <tr><td>Incoming interface</td><td><input type="text" name="iif" value="{{.Rule.IIF}}"></td></tr>
-    <tr><td>Outgoing interface</td><td><input type="text" name="oif" value="{{.Rule.OIF}}"></td></tr>
-  </table>
-  <p><label><input type="checkbox" name="enabled" value="1" {{if .Enabled}}checked{{end}}> Enabled</label></p>
-  <button type="submit">{{if .ID}}Save rule{{else}}Add rule{{end}}</button>
+
+    <div class="field-row"><label class="form-label" for="rule-{{.ID}}-family">Family</label><div class="field-control"><select class="form-select" id="rule-{{.ID}}-family" name="family"><option value="4" {{if eq .Rule.Family 4}}selected{{end}}>IPv4</option><option value="6" {{if eq .Rule.Family 6}}selected{{end}}>IPv6</option></select></div></div>
+    <div class="field-row"><label class="form-label" for="rule-{{.ID}}-priority">Priority</label><div class="field-control"><input class="form-control" id="rule-{{.ID}}-priority" type="number" min="1" name="priority" value="{{.Rule.Priority}}" required></div></div>
+    <div class="field-row"><label class="form-label" for="rule-{{.ID}}-table">Table</label><div class="field-control"><input class="form-control" id="rule-{{.ID}}-table" type="number" min="1" name="table" value="{{.Rule.Table}}" required></div></div>
+    <div class="field-row"><label class="form-label" for="rule-{{.ID}}-source">Source CIDR</label><div class="field-control"><input class="form-control" id="rule-{{.ID}}-source" type="text" name="source" value="{{.Rule.Source}}" placeholder="all"></div></div>
+    <div class="field-row"><label class="form-label" for="rule-{{.ID}}-destination">Destination CIDR</label><div class="field-control"><input class="form-control" id="rule-{{.ID}}-destination" type="text" name="destination" value="{{.Rule.Destination}}" placeholder="all"></div></div>
+    <div class="field-row"><label class="form-label" for="rule-{{.ID}}-mark">Firewall mark</label><div class="field-control"><input class="form-control" id="rule-{{.ID}}-mark" type="text" name="mark" value="{{.MarkText}}" placeholder="0x300"></div></div>
+    <div class="field-row"><label class="form-label" for="rule-{{.ID}}-mask">Mark mask</label><div class="field-control"><input class="form-control" id="rule-{{.ID}}-mask" type="text" name="mask" value="{{.MaskText}}" placeholder="0xffffffff"></div></div>
+    <div class="field-row"><label class="form-label" for="rule-{{.ID}}-iif">Incoming interface</label><div class="field-control"><input class="form-control" id="rule-{{.ID}}-iif" type="text" name="iif" value="{{.Rule.IIF}}"></div></div>
+    <div class="field-row"><label class="form-label" for="rule-{{.ID}}-oif">Outgoing interface</label><div class="field-control"><input class="form-control" id="rule-{{.ID}}-oif" type="text" name="oif" value="{{.Rule.OIF}}"></div></div>
+
+  <div class="mb-3"><label class="form-check-label d-inline-flex align-items-center gap-2 me-3"><input class="form-check-input m-0" type="checkbox" name="enabled" value="1" {{if .Enabled}}checked{{end}}> Enabled</label></div>
+  <button class="btn btn-primary" type="submit">{{if .ID}}Save rule{{else}}Add rule{{end}}</button>
 </form>
 {{end}}
 {{define "routing.html.tmpl"}}
@@ -43,29 +43,29 @@
 </div>
 <div class="card section-gap">
   <h2>Static routes</h2>
-  {{if not .ReadOnly}}<details><summary>Add static route</summary>{{template "policy_route_form" .NewRoute}}</details>{{end}}
-  <table>
+  {{if not .ReadOnly}}<details class="disclosure"><summary class="btn btn-outline-primary btn-sm">Add static route</summary><div class="disclosure-panel entry-form">{{template "policy_route_form" .NewRoute}}</div></details>{{end}}
+  <div class="table-responsive"><table class="table table-sm">
     <tr><th>Destination</th><th>Table</th><th>Interface</th><th>Gateway / source</th><th>Metric / scope</th><th>Announce BGP</th><th>State</th>{{if not .ReadOnly}}<th>Actions</th>{{end}}</tr>
     {{range .Routes}}
     <tr><td>{{.Route.Destination}}</td><td>{{.Route.Table}}</td><td>{{.Route.Device}}</td><td>{{.Route.Gateway}}<br><small>{{.Route.Source}}</small></td><td>{{.Route.Metric}} / {{if .Route.Scope}}{{.Route.Scope}}{{else}}auto{{end}}</td><td>{{if .Route.AnnounceBGP}}Yes{{else}}No{{end}}</td><td><span class="badge {{.Status}}">{{.Status}}</span>{{if .Error}}<div class="error-text">{{.Error}}</div>{{end}}</td>
-    {{if not $.ReadOnly}}<td><details><summary>Edit</summary>{{template "policy_route_form" .}}</details><form method="post" action="/routing/delete" onsubmit="return confirm('Delete this route?')"><input type="hidden" name="id" value="{{.ID}}"><button>Delete</button></form></td>{{end}}</tr>
-    {{else}}<tr><td colspan="8" class="muted">No static routes configured.</td></tr>{{end}}
-  </table>
+    {{if not $.ReadOnly}}<td><details class="disclosure edit-panel"><summary class="btn btn-sm btn-outline-secondary">Edit</summary><div class="disclosure-panel">{{template "policy_route_form" .}}</div></details><form method="post" action="/routing/delete" onsubmit="return confirm('Delete this route?')"><input type="hidden" name="id" value="{{.ID}}"><button class="btn btn-sm btn-outline-danger" type="submit">Delete</button></form></td>{{end}}</tr>
+    {{else}}<tr><td colspan="{{if $.ReadOnly}}7{{else}}8{{end}}" class="muted">No static routes configured.</td></tr>{{end}}
+  </table></div>
 </div>
 <div class="card section-gap">
   <h2>IP rules</h2>
-  {{if not .ReadOnly}}<details><summary>Add IP rule</summary>{{template "policy_rule_form" .NewRule}}</details>{{end}}
-  <table>
+  {{if not .ReadOnly}}<details class="disclosure"><summary class="btn btn-outline-primary btn-sm">Add IP rule</summary><div class="disclosure-panel entry-form">{{template "policy_rule_form" .NewRule}}</div></details>{{end}}
+  <div class="table-responsive"><table class="table table-sm">
     <tr><th>Family</th><th>Priority</th><th>Source / destination</th><th>Mark / mask</th><th>IIF / OIF</th><th>Table</th><th>State</th>{{if not .ReadOnly}}<th>Actions</th>{{end}}</tr>
     {{range .Rules}}
     <tr><td>IPv{{.Rule.Family}}</td><td>{{.Rule.Priority}}</td><td>{{if .Rule.Source}}{{.Rule.Source}}{{else}}all{{end}} / {{if .Rule.Destination}}{{.Rule.Destination}}{{else}}all{{end}}</td><td>{{.MarkText}} / {{.MaskText}}</td><td>{{.Rule.IIF}} / {{.Rule.OIF}}</td><td>{{.Rule.Table}}</td><td><span class="badge {{.Status}}">{{.Status}}</span>{{if .Error}}<div class="error-text">{{.Error}}</div>{{end}}</td>
-    {{if not $.ReadOnly}}<td><details><summary>Edit</summary>{{template "policy_rule_form" .}}</details><form method="post" action="/routing/delete" onsubmit="return confirm('Delete this rule?')"><input type="hidden" name="id" value="{{.ID}}"><button>Delete</button></form></td>{{end}}</tr>
-    {{else}}<tr><td colspan="8" class="muted">No IP rules configured.</td></tr>{{end}}
-  </table>
+    {{if not $.ReadOnly}}<td><details class="disclosure edit-panel"><summary class="btn btn-sm btn-outline-secondary">Edit</summary><div class="disclosure-panel">{{template "policy_rule_form" .}}</div></details><form method="post" action="/routing/delete" onsubmit="return confirm('Delete this rule?')"><input type="hidden" name="id" value="{{.ID}}"><button class="btn btn-sm btn-outline-danger" type="submit">Delete</button></form></td>{{end}}</tr>
+    {{else}}<tr><td colspan="{{if $.ReadOnly}}7{{else}}8{{end}}" class="muted">No IP rules configured.</td></tr>{{end}}
+  </table></div>
 </div>
 {{if not .ReadOnly}}
 <div class="card section-gap"><h2>Import JSON configuration</h2><p>Append routes and rules from the policy JSON format. Duplicate enabled entries are rejected atomically.</p>
-<form method="post" action="/routing/import"><textarea name="config" rows="8" style="width:100%;font-family:monospace" required placeholder='{"routes":[],"rules":[]}'></textarea><p><button>Import</button></p></form></div>
+<form method="post" action="/routing/import"><textarea class="form-control font-monospace" aria-label="Policy JSON configuration" name="config" rows="8" required placeholder='{"routes":[],"rules":[]}'></textarea><p><button class="btn btn-primary" type="submit">Import</button></p></form></div>
 {{end}}
 {{template "admin_footer" .}}
 {{end}}

@@ -82,10 +82,12 @@ type SpecialDomainSourceState struct {
 type SpecialDomainSourceSnapshot struct {
 	State    SpecialDomainSourceState
 	Patterns []string
+	Policies map[string]DomainPolicy
 }
 
 type specialDomainCSV struct {
 	Patterns []string
+	Policies map[string]DomainPolicy
 }
 
 func normalizeSpecialDomainPattern(value string) (string, error) {
@@ -125,6 +127,7 @@ func parseSpecialDomainsCSV(r io.Reader) (*specialDomainCSV, error) {
 
 	seen := make(map[string]struct{})
 	var patterns []string
+	policies := make(map[string]DomainPolicy)
 	line := 0
 	for {
 		record, err := reader.Read()
@@ -158,13 +161,18 @@ func parseSpecialDomainsCSV(r io.Reader) (*specialDomainCSV, error) {
 			continue
 		}
 		if strings.EqualFold(record[0], "domain") || strings.EqualFold(record[0], "pattern") {
-			if len(record) == 1 || allFieldsEmpty(record[1:]) {
+			if len(record) == 1 || allFieldsEmpty(record[1:]) || strings.EqualFold(record[1], "routing_type") {
 				continue
 			}
 		}
-		if len(record) > 1 && !allFieldsEmpty(record[1:]) {
-			return nil, fmt.Errorf("CSV line %d: expected one domain-pattern column", line)
+		if len(record) > 3 && !allFieldsEmpty(record[3:]) {
+			return nil, fmt.Errorf("CSV line %d: expected domain[,routing_type[,routing_target]]", line)
 		}
+		kind, target := "", ""
+		if len(record) > 1 { kind = record[1] }
+		if len(record) > 2 { target = record[2] }
+		policy, err := parseDomainPolicy(kind, target)
+		if err != nil { return nil, fmt.Errorf("CSV line %d: %w", line, err) }
 		pattern, err := normalizeSpecialDomainPattern(record[0])
 		if err != nil {
 			return nil, fmt.Errorf("CSV line %d: %w", line, err)
@@ -173,13 +181,14 @@ func parseSpecialDomainsCSV(r io.Reader) (*specialDomainCSV, error) {
 			continue
 		}
 		seen[pattern] = struct{}{}
+		if kind != "" || target != "" { policies[pattern] = policy }
 		patterns = append(patterns, pattern)
 	}
 	if len(patterns) == 0 {
 		return nil, fmt.Errorf("CSV contains no special domains")
 	}
 	sort.Strings(patterns)
-	return &specialDomainCSV{Patterns: patterns}, nil
+	return &specialDomainCSV{Patterns: patterns, Policies: policies}, nil
 }
 
 func allFieldsEmpty(fields []string) bool {
@@ -207,6 +216,10 @@ func importSpecialDomainsConn(ctx context.Context, conn *sql.Conn, parsed *speci
 	}
 	defer stmt.Close()
 	for _, pattern := range parsed.Patterns {
+		if policy, explicit := parsed.Policies[pattern]; explicit {
+			if _, err := conn.ExecContext(ctx, `INSERT INTO special_domains(domain, enabled, routing_type, routing_target) VALUES(?, 1, ?, ?) ON CONFLICT(domain) DO UPDATE SET enabled=1, routing_type=excluded.routing_type, routing_target=excluded.routing_target`, pattern, policy.Type, policy.Target); err != nil { return err }
+			continue
+		}
 		if _, err := stmt.ExecContext(ctx, pattern); err != nil {
 			return err
 		}
@@ -215,22 +228,24 @@ func importSpecialDomainsConn(ctx context.Context, conn *sql.Conn, parsed *speci
 }
 
 func exportSpecialDomainsCSV(db *sql.DB, w io.Writer) error {
-	rows, err := db.Query(`SELECT domain FROM special_domains WHERE enabled = 1 ORDER BY domain`)
+	rows, err := db.Query(`SELECT domain, routing_type, routing_target FROM special_domains WHERE enabled = 1 ORDER BY domain`)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	writer := csv.NewWriter(w)
 	for rows.Next() {
-		var pattern string
-		if err := rows.Scan(&pattern); err != nil {
+		var pattern, kind, target string
+		if err := rows.Scan(&pattern, &kind, &target); err != nil {
 			return err
 		}
 		pattern, err = normalizeSpecialDomainPattern(pattern)
 		if err != nil {
 			continue
 		}
-		if err := writer.Write([]string{pattern}); err != nil {
+		record := []string{pattern}
+		if kind != domainRoute || target != "" { record = append(record, kind, target) }
+		if err := writer.Write(record); err != nil {
 			return err
 		}
 	}
@@ -300,6 +315,7 @@ func fetchSpecialDomainSources(ctx context.Context, db *sql.DB, client *http.Cli
 				Patterns: len(parsed.Patterns),
 			},
 			Patterns: parsed.Patterns,
+			Policies: parsed.Policies,
 		})
 	}
 	return snapshots, nil
@@ -345,6 +361,11 @@ func applySpecialDomainSourcesFrom(ctx context.Context, db sqlQueryer, cfg *Conf
 		state.Loaded = true
 		snapshot.State = state
 		for _, pattern := range snapshot.Patterns {
+			if cfg.DomainPolicies == nil { cfg.DomainPolicies = make(map[string]DomainPolicy) }
+			// Earlier/persistent entries have priority on identical patterns.
+			if _, exists := cfg.SpecialDomains[pattern]; !exists {
+				if p, ok := snapshot.Policies[pattern]; ok { cfg.DomainPolicies[pattern] = p }
+			}
 			cfg.SpecialDomains[pattern] = struct{}{}
 			cfg.SpecialDomainMatcher.Add(pattern)
 		}

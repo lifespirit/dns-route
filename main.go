@@ -52,7 +52,7 @@ const (
 	ipv6FreeBind               = 78
 )
 
-//go:embed templates/*.tmpl
+//go:embed templates/*.tmpl static/bootstrap.min.css static/admin.css static/bootstrap.LICENSE
 var templateFS embed.FS
 
 var templates = template.Must(template.ParseFS(
@@ -165,6 +165,8 @@ type Config struct {
 	ForwardZones                 []ForwardZone
 	SpecialDomains               map[string]struct{}
 	SpecialDomainMatcher         *SpecialDomainMatcher
+	DomainPolicies               map[string]DomainPolicy
+	DefaultIPSet                 string
 	SpecialDomainSources         []SpecialDomainSourceState
 	SpecialDomainSourceSnapshots []SpecialDomainSourceSnapshot
 	DNSRecordSources             []DNSRecordSourceState
@@ -344,6 +346,7 @@ type App struct {
 	startedAt  time.Time
 
 	routeMgr *RouteManager
+	ipsetMgr *IPSetManager
 
 	routeErrMu    sync.Mutex
 	routeErrorLog []routeErrorDiagnostic
@@ -466,7 +469,10 @@ type pageData struct {
 	Upstreams            []upstreamView
 	ForwardZones         []forwardZoneView
 	SpecialDomains       []string
+	SpecialPolicies      map[string]DomainPolicy
 	SpecialDomainSources []SpecialDomainSourceState
+	SpecialQuery         string
+	SpecialSearchError   string
 	SpecialPage          int
 	SpecialTotalPages    int
 	SpecialTotalDomains  int
@@ -631,6 +637,8 @@ func main() {
 	}
 	manager.reconcile()
 
+	app.ipsetMgr = NewIPSetManager()
+	app.startIPSetRetry()
 	app.syncUpstreamCircuits(cfg)
 	app.routeMgr, err = NewRouteManager(app, 8)
 	if err != nil {
@@ -716,7 +724,22 @@ func (rm *RouteManager) worker() {
 	}
 }
 
-func (rm *RouteManager) EnsureIPs(ips []net.IP) {
+func (rm *RouteManager) EnsureIPs(ips []net.IP) { rm.EnsureIPsInTable(ips, 0) }
+
+func routeTargetKey(value string, table int) string {
+	if table == 0 { return value }
+	return strconv.Itoa(table)+"|"+value
+}
+
+func routeTargetFromKey(key string) (int,string) {
+	if i := strings.IndexByte(key, '|'); i >= 0 {
+		table, _ := strconv.Atoi(key[:i])
+		return table,key[i+1:]
+	}
+	return 0,key
+}
+
+func (rm *RouteManager) EnsureIPsInTable(ips []net.IP, table int) {
 	now := time.Now()
 	unique := map[string]struct{}{}
 	for _, ip := range ips {
@@ -724,7 +747,7 @@ func (rm *RouteManager) EnsureIPs(ips []net.IP) {
 		if routeIP == nil {
 			continue
 		}
-		ipString := routeIP.String()
+		ipString := routeTargetKey(routeIP.String(), table)
 		if _, ok := unique[ipString]; ok {
 			continue
 		}
@@ -732,7 +755,7 @@ func (rm *RouteManager) EnsureIPs(ips []net.IP) {
 
 		defaultCIDR := defaultCIDRForIP(routeIP)
 		rm.app.routeConfigMu.RLock()
-		covered := rm.backendsCoverIP(routeIP)
+		covered := rm.backendsCoverIPInTable(routeIP, table)
 		rm.app.routeConfigMu.RUnlock()
 		if covered {
 			rm.completeIPApplied(ipString, defaultCIDR, false)
@@ -774,12 +797,14 @@ func (rm *RouteManager) EnsureIPs(ips []net.IP) {
 
 // EnsureIPsAndWait ensures routes for the supplied addresses and returns only
 // after every route is present or at least one route attempt has failed.
-func (rm *RouteManager) EnsureIPsAndWait(ips []net.IP) error {
+func (rm *RouteManager) EnsureIPsAndWait(ips []net.IP) error { return rm.EnsureIPsAndWaitInTable(ips, 0) }
+
+func (rm *RouteManager) EnsureIPsAndWaitInTable(ips []net.IP, table int) error {
 	unique := make(map[string]net.IP, len(ips))
 	for _, ip := range ips {
 		routeIP := normalizeRouteIP(ip)
 		if routeIP != nil {
-			unique[routeIP.String()] = routeIP
+			unique[routeTargetKey(routeIP.String(), table)] = routeIP
 		}
 	}
 
@@ -788,7 +813,7 @@ func (rm *RouteManager) EnsureIPsAndWait(ips []net.IP) error {
 	for ipString, routeIP := range unique {
 		defaultCIDR := defaultCIDRForIP(routeIP)
 		rm.app.routeConfigMu.RLock()
-		covered := rm.backendsCoverIP(routeIP)
+		covered := rm.backendsCoverIPInTable(routeIP, table)
 		rm.app.routeConfigMu.RUnlock()
 		if covered {
 			rm.completeIPApplied(ipString, defaultCIDR, false)
@@ -841,11 +866,12 @@ func (rm *RouteManager) processIPOnce(ctx context.Context, ip string) error {
 	rm.app.routeConfigMu.RLock()
 	defer rm.app.routeConfigMu.RUnlock()
 	cfg := rm.app.getConfig()
-	parsed := normalizeRouteIP(net.ParseIP(ip))
+	table, address := routeTargetFromKey(ip)
+	parsed := normalizeRouteIP(net.ParseIP(address))
 	if parsed == nil {
 		return fmt.Errorf("invalid route IP %q", ip)
 	}
-	ip = parsed.String()
+	ip = routeTargetKey(parsed.String(), table)
 
 	addr, ok := netip.AddrFromSlice(parsed)
 	if !ok {
@@ -854,7 +880,7 @@ func (rm *RouteManager) processIPOnce(ctx context.Context, ip string) error {
 	addr = addr.Unmap()
 	resolution := hostPrefixResolution(addr)
 	defaultCIDR := resolution.Prefix.String()
-	if rm.backendsCoverAddress(addr) {
+	if rm.backendsCoverAddressInTable(addr, table) {
 		rm.completeIPApplied(ip, defaultCIDR, false)
 		return nil
 	}
@@ -862,7 +888,7 @@ func (rm *RouteManager) processIPOnce(ctx context.Context, ip string) error {
 	if cfg.LookupCIDR {
 		atomic.AddUint64(&rm.app.lookupCIDRAttempts, 1)
 		val, _, _ := rm.lookupGroup.Do(ip, func() (any, error) {
-			if rm.backendsCoverAddress(addr) {
+			if rm.backendsCoverAddressInTable(addr, table) {
 				return resolution, nil
 			}
 			resolved, resolveErr := rm.prefixResolver.Resolve(ctx, addr)
@@ -884,18 +910,20 @@ func (rm *RouteManager) processIPOnce(ctx context.Context, ip string) error {
 		IP:         addr,
 		Prefix:     resolution.Prefix,
 		ResolvedBy: resolution.Source,
+		Table: table,
 	}
-	applyResult, applyErr, _ := rm.applyGroup.Do(cidr, func() (any, error) {
+	cidrKey := routeTargetKey(cidr, table)
+	applyResult, applyErr, _ := rm.applyGroup.Do(cidrKey, func() (any, error) {
 		rm.cidrMu.Lock()
-		rm.cidrCache[cidr] = routeCacheEntry{State: StatePending, CIDR: cidr, UpdatedAt: time.Now()}
+		rm.cidrCache[cidrKey] = routeCacheEntry{State: StatePending, CIDR: cidr, UpdatedAt: time.Now()}
 		rm.cidrMu.Unlock()
 
 		kernelChanged, err := rm.ensureBackends(ctx, intent)
 		if err != nil {
-			rm.markCIDRFailed(cidr, time.Now())
+			rm.markCIDRFailed(cidrKey, time.Now())
 			return kernelChanged, err
 		}
-		rm.markCIDRApplied(cidr, time.Now())
+		rm.markCIDRApplied(cidrKey, time.Now())
 		return kernelChanged, nil
 	})
 
@@ -1019,7 +1047,8 @@ func (rm *RouteManager) completeIPApplied(ip, cidr string, kernelChanged bool) {
 	rm.ipMu.Unlock()
 
 	if resetRequested && (kernelChanged || pendingKernelChange) {
-		rm.app.resetConntrackForIP(ip)
+		_, address := routeTargetFromKey(ip)
+		rm.app.resetConntrackForIP(address)
 	}
 }
 
@@ -1044,15 +1073,19 @@ func (rm *RouteManager) markCIDRFailed(cidr string, now time.Time) {
 	rm.cidrMu.Unlock()
 }
 
-func (rm *RouteManager) backendsCoverIP(ip net.IP) bool {
+func (rm *RouteManager) backendsCoverIP(ip net.IP) bool { return rm.backendsCoverIPInTable(ip, 0) }
+
+func (rm *RouteManager) backendsCoverIPInTable(ip net.IP, table int) bool {
 	addr, ok := netip.AddrFromSlice(ip)
 	if !ok {
 		return false
 	}
-	return rm.backendsCoverAddress(addr.Unmap())
+	return rm.backendsCoverAddressInTable(addr.Unmap(), table)
 }
 
-func (rm *RouteManager) backendsCoverAddress(addr netip.Addr) bool {
+func (rm *RouteManager) backendsCoverAddress(addr netip.Addr) bool { return rm.backendsCoverAddressInTable(addr, 0) }
+
+func (rm *RouteManager) backendsCoverAddressInTable(addr netip.Addr, table int) bool {
 	rm.backendMu.RLock()
 	defer rm.backendMu.RUnlock()
 
@@ -1061,6 +1094,10 @@ func (rm *RouteManager) backendsCoverAddress(addr netip.Addr) bool {
 		return false
 	}
 	for _, backend := range rm.backends {
+		if scoped, ok := backend.(interface { CoversAddressInTable(netip.Addr, int) bool }); ok {
+			if !scoped.CoversAddressInTable(addr, table) { return false }
+			continue
+		}
 		if backend == nil || !backend.CoversAddress(addr) {
 			return false
 		}
@@ -1440,6 +1477,7 @@ func loadConfigFromQueryer(ctx context.Context, db sqlQueryer, dnsSnapshots []DN
 		UpstreamPriority:     make(map[string]int),
 		SpecialDomains:       make(map[string]struct{}),
 		SpecialDomainMatcher: newSpecialDomainMatcher(),
+		DomainPolicies:       make(map[string]DomainPolicy),
 		LocalA:               make(map[string][]LocalRecord),
 		LocalAAAA:            make(map[string][]LocalRecord),
 		DNSRecordIndex:       newDNSRecordWebIndex(),
@@ -1468,6 +1506,7 @@ func loadConfigFromQueryer(ctx context.Context, db sqlQueryer, dnsSnapshots []DN
 	}
 	cfg.RouteMode = routing.Mode
 	cfg.RouteTable = routing.Table
+	cfg.DefaultIPSet = strings.TrimSpace(settings["default_ipset"])
 	cfg.RouteIPv4 = routing.IPv4
 	cfg.RouteIPv6 = routing.IPv6
 	cfg.BGP = routing.BGP
@@ -1511,6 +1550,7 @@ func loadConfigFromQueryer(ctx context.Context, db sqlQueryer, dnsSnapshots []DN
 	if err := readDNSRecordsFrom(ctx, db, cfg); err != nil {
 		return nil, err
 	}
+	if err := cfg.validateDomainPolicies(); err != nil { return nil, err }
 	cfg.DNSRecordIndex.finalize()
 	cfg.ListenAddrs = uniqueStrings(cfg.ListenAddrs)
 	cfg.Upstreams = uniqueStrings(cfg.Upstreams)
@@ -1565,6 +1605,7 @@ func initDB(db *sql.DB) error {
 			return err
 		}
 	}
+	if err := migrateDomainPolicies(db); err != nil { return err }
 	if err := ensureDNSRecordSourceModeColumn(db); err != nil {
 		return err
 	}
@@ -1706,20 +1747,24 @@ func readSpecialDomains(db *sql.DB, cfg *Config) error {
 }
 
 func readSpecialDomainsFrom(ctx context.Context, db sqlQueryer, cfg *Config) error {
-	rows, err := db.QueryContext(ctx, `SELECT domain FROM special_domains WHERE enabled = 1 ORDER BY domain`)
+	rows, err := db.QueryContext(ctx, `SELECT domain, routing_type, routing_target FROM special_domains WHERE enabled = 1 ORDER BY domain`)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var v string
-		if err := rows.Scan(&v); err != nil {
+		var v, kind, target string
+		if err := rows.Scan(&v, &kind, &target); err != nil {
 			return err
 		}
 		pattern, err := normalizeSpecialDomainPattern(v)
 		if err != nil {
 			continue
 		}
+		policy, err := parseDomainPolicy(kind, target)
+		if err != nil { return fmt.Errorf("domain %s: %w", pattern, err) }
+		if cfg.DomainPolicies == nil { cfg.DomainPolicies = make(map[string]DomainPolicy) }
+		cfg.DomainPolicies[pattern] = policy
 		cfg.SpecialDomains[pattern] = struct{}{}
 		if cfg.SpecialDomainMatcher == nil {
 			cfg.SpecialDomainMatcher = newSpecialDomainMatcher()
@@ -2149,6 +2194,7 @@ func (a *App) activateReloadedConfig(ctx context.Context, oldCfg, cfg *Config) e
 	a.routeMgr.ResetCaches()
 	a.routeConfigMu.Unlock()
 
+	if a.ipsetMgr != nil { a.ipsetMgr.reconcile(cfg) }
 	a.syncUpstreamCircuits(cfg)
 	a.reconcileListeners(cfg)
 	logConfig("CONFIG reloaded", cfg)
@@ -2506,6 +2552,7 @@ func (a *App) listenerViews() []listenerView {
 func (a *App) startHTTP() error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", a.handleAdmin)
+	mux.HandleFunc("/assets/", serveAdminAsset)
 	mux.HandleFunc("/settings", a.handleSettingsPage)
 	mux.HandleFunc("/upstreams", a.handleUpstreamsPage)
 	mux.HandleFunc("/special-domains", a.handleSpecialDomainsPage)
@@ -2689,12 +2736,15 @@ func (a *App) handleSpecialDomainsPage(w http.ResponseWriter, r *http.Request) {
 			page = parsed
 		}
 	}
-	view, err := loadSpecialDomainPage(a.db, page)
+	view, err := loadSpecialDomainPage(a.db, r.URL.Query().Get("q"), page)
 	if err != nil {
 		renderError(w, http.StatusInternalServerError, err)
 		return
 	}
 	data.SpecialDomains = view.Patterns
+	data.SpecialPolicies = view.Policies
+	data.SpecialQuery = view.Query
+	data.SpecialSearchError = view.SearchError
 	data.SpecialPage = view.Page
 	data.SpecialTotalPages = view.TotalPages
 	data.SpecialTotalDomains = view.TotalDomains
@@ -2820,6 +2870,7 @@ func (a *App) handleRoutesReload(w http.ResponseWriter, r *http.Request) {
 		a.routeMgr.ResetCaches()
 	}
 	a.routeConfigMu.Unlock()
+	if a.ipsetMgr != nil { a.ipsetMgr.reconcile(a.getConfig()) }
 	if err != nil {
 		renderError(w, http.StatusInternalServerError, err)
 		return
@@ -2880,7 +2931,8 @@ func (a *App) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 		"wg_gateway_v4":           strings.TrimSpace(r.FormValue("wg_gateway_v4")),
 		"wg_gateway_v6":           strings.TrimSpace(r.FormValue("wg_gateway_v6")),
 		"route_mode":              strings.TrimSpace(r.FormValue("route_mode")),
-		"route_table":             strings.TrimSpace(r.FormValue("route_table")),
+		"default_route_table":     strings.TrimSpace(r.FormValue("default_route_table")),
+		"default_ipset":           strings.TrimSpace(r.FormValue("default_ipset")),
 		"route_ipv4":              boolSetting(formBoolean(r, "route_ipv4")),
 		"route_ipv6":              boolSetting(formBoolean(r, "route_ipv6")),
 		"bgp_local_asn":           strings.TrimSpace(r.FormValue("bgp_local_asn")),
@@ -2898,6 +2950,8 @@ func (a *App) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 		"reply_before_route":      boolSetting(formBoolean(r, "reply_before_route")),
 		"listener_freebind":       boolSetting(formBoolean(r, "listener_freebind")),
 	}
+	if _, exists := r.PostForm["default_route_table"]; !exists { settings["default_route_table"] = strings.TrimSpace(r.FormValue("route_table")) }
+	if _, exists := r.PostForm["default_ipset"]; !exists { settings["default_ipset"] = stored["default_ipset"] }
 	if _, err := parseRoutingSettings(settings); err != nil {
 		renderError(w, http.StatusBadRequest, err)
 		return
@@ -3079,7 +3133,13 @@ func (a *App) handleSpecialAdd(w http.ResponseWriter, r *http.Request) {
 		renderError(w, http.StatusBadRequest, err)
 		return
 	}
-	a.handleSimpleInsert(w, r, "/special-domains", `INSERT INTO special_domains(domain, enabled) VALUES(?, 1) ON CONFLICT(domain) DO UPDATE SET enabled = 1`, pattern)
+	policy, err := parseDomainPolicy(r.FormValue("routing_type"), r.FormValue("routing_target"))
+	if err != nil { renderError(w, http.StatusBadRequest, err); return }
+	if err := a.applyConfigMutation(r.Context(), func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(r.Context(), `INSERT INTO special_domains(domain, enabled, routing_type, routing_target) VALUES(?, 1, ?, ?) ON CONFLICT(domain) DO UPDATE SET enabled=1, routing_type=excluded.routing_type, routing_target=excluded.routing_target`, pattern, policy.Type, policy.Target)
+		return err
+	}); err != nil { renderError(w, http.StatusBadRequest, err); return }
+	redirectAdmin(w, r, "/special-domains")
 }
 func (a *App) handleSpecialDelete(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -3224,17 +3284,24 @@ func (a *App) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 
 	if resp := a.localResponse(req, q); resp != nil {
 		cfg := a.getConfig()
+		if err := a.applyIPSetAnswer(name, q.Qtype, resp.Answer, cfg); err != nil {
+			atomic.AddUint64(&a.servfailCount, 1)
+			log.Printf("IPSET_BEFORE_REPLY_ERROR name=%s error=%v", name, err)
+			respondSERVFAIL(w, req)
+			return
+		}
 		ips := a.routeIPsFromAnswers(name, q.Qtype, resp.Answer, cfg)
+		table := a.routeTableForName(name, cfg)
 		if cfg.ReplyBeforeRoute {
 			atomic.AddUint64(&a.localAnswers, 1)
 			a.writeDNSResponse(w, req, resp)
 			if len(ips) > 0 {
-				a.routeMgr.EnsureIPs(ips)
+				a.routeMgr.EnsureIPsInTable(ips, table)
 			}
 			return
 		}
 		if len(ips) > 0 {
-			if err := a.routeMgr.EnsureIPsAndWait(ips); err != nil {
+			if err := a.routeMgr.EnsureIPsAndWaitInTable(ips, table); err != nil {
 				atomic.AddUint64(&a.servfailCount, 1)
 				log.Printf("ROUTE_BEFORE_REPLY_ERROR name=%s qtype=%s local=true error=%v", name, dns.TypeToString[q.Qtype], err)
 				respondSERVFAIL(w, req)
@@ -3270,16 +3337,23 @@ func (a *App) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 		} else {
 			atomic.AddUint64(&a.cacheHits, 1)
 			cfg := a.getConfig()
+			if err := a.applyIPSetAnswer(name, q.Qtype, cached.Answer, cfg); err != nil {
+				atomic.AddUint64(&a.servfailCount, 1)
+				log.Printf("IPSET_BEFORE_REPLY_ERROR name=%s error=%v", name, err)
+				respondSERVFAIL(w, req)
+				return
+			}
 			ips := a.routeIPsFromAnswers(name, q.Qtype, cached.Answer, cfg)
+			table := a.routeTableForName(name, cfg)
 			if cfg.ReplyBeforeRoute {
 				a.writeDNSResponse(w, req, cached)
 				if len(ips) > 0 {
-					a.routeMgr.EnsureIPs(ips)
+					a.routeMgr.EnsureIPsInTable(ips, table)
 				}
 				return
 			}
 			if len(ips) > 0 {
-				if err := a.routeMgr.EnsureIPsAndWait(ips); err != nil {
+				if err := a.routeMgr.EnsureIPsAndWaitInTable(ips, table); err != nil {
 					atomic.AddUint64(&a.servfailCount, 1)
 					log.Printf("ROUTE_BEFORE_REPLY_ERROR name=%s qtype=%s cached=true error=%v", name, dns.TypeToString[q.Qtype], err)
 					respondSERVFAIL(w, req)
@@ -3310,19 +3384,26 @@ func (a *App) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 	}
 
 	cfg := a.getConfig()
+	if err := a.applyIPSetAnswer(name, q.Qtype, resp.Answer, cfg); err != nil {
+		atomic.AddUint64(&a.servfailCount, 1)
+		log.Printf("IPSET_BEFORE_REPLY_ERROR name=%s error=%v", name, err)
+		respondSERVFAIL(w, req)
+		return
+	}
 	ips := a.routeIPsFromAnswers(name, q.Qtype, resp.Answer, cfg)
+	table := a.routeTableForName(name, cfg)
 
 	if cfg.ReplyBeforeRoute {
 		a.writeDNSResponse(w, req, resp)
 		atomic.AddUint64(&a.forwardedOK, 1)
 		if len(ips) > 0 {
-			a.routeMgr.EnsureIPs(ips)
+			a.routeMgr.EnsureIPsInTable(ips, table)
 		}
 		return
 	}
 
 	if len(ips) > 0 {
-		if err := a.routeMgr.EnsureIPsAndWait(ips); err != nil {
+		if err := a.routeMgr.EnsureIPsAndWaitInTable(ips, table); err != nil {
 			atomic.AddUint64(&a.servfailCount, 1)
 			log.Printf("ROUTE_BEFORE_REPLY_ERROR name=%s qtype=%s cached=false error=%v", name, dns.TypeToString[q.Qtype], err)
 			respondSERVFAIL(w, req)
@@ -4121,7 +4202,7 @@ func orderedUpstreamTargets(upstreams []upstreamTarget) []upstreamTarget {
 }
 
 func (a *App) routeIPsFromAnswers(name string, qtype uint16, answers []dns.RR, cfg *Config) []net.IP {
-	if !a.routeEnabledForQuestion(qtype, cfg) || !a.isSpecial(name) {
+	if policy, matched := cfg.domainPolicy(name); !a.routeEnabledForQuestion(qtype, cfg) || !matched || policy.Type != domainRoute {
 		return nil
 	}
 	seen := map[string]struct{}{}
@@ -4351,7 +4432,10 @@ func (a *App) resetConntrackForIP(ipString string) {
 }
 
 func (a *App) recordRouteAddError(ip, cidr string, routeErr, reloadErr error, recovered bool) {
-	cfg := a.getConfig()
+	a.recordRouteAddErrorForConfig(a.getConfig(), ip, cidr, routeErr, reloadErr, recovered)
+}
+
+func (a *App) recordRouteAddErrorForConfig(cfg *Config, ip, cidr string, routeErr, reloadErr error, recovered bool) {
 	diag := routeErrorDiagnostic{
 		Time:                    time.Now().Format(time.RFC3339Nano),
 		Backend:                 KernelRouteBackendName,

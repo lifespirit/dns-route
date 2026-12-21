@@ -87,7 +87,7 @@ wg_interface       = awg0
 wg_gateway_v4      = 10.66.66.1
 wg_gateway_v6      = <empty, or the tunnel IPv6 peer>
 route_mode         = kernel
-route_table        = 101
+default_route_table        = 101
 route_ipv4         = 1
 route_ipv6         = 1 or 0
 lookup_cidr        = 1
@@ -182,7 +182,7 @@ The setting name `wg_interface` is historical. The kernel backend only needs a L
 ```text
 wg_interface  = xray0
 wg_gateway_v4 = 198.18.0.1
-route_table   = 101
+default_route_table   = 101
 route_mode    = kernel
 ```
 

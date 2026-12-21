@@ -2,7 +2,7 @@
 {{template "admin_header" .}}
 <div class="card">
   <h2>Runtime</h2>
-  <table>
+  <div class="table-responsive"><table class="table table-sm">
     <tr><td>Listen addresses</td><td>{{.Runtime.ListenAddrs}}</td></tr>
     <tr><td>Default upstreams</td><td>{{.Runtime.DefaultUpstreams}}</td></tr>
     <tr><td>Conditional forward zones</td><td>{{.Runtime.ActiveForwardZones}} active / {{.Runtime.ForwardZones}} configured</td></tr>
@@ -14,7 +14,8 @@
     <tr><td>Local AAAA domains</td><td>{{.Runtime.LocalAAAADomains}}</td></tr>
     <tr><td>DNS-record sources</td><td>{{.Runtime.LoadedDNSRecordSources}} loaded / {{.Runtime.DNSRecordSources}} configured</td></tr>
     <tr><td>Route mode</td><td>{{.Config.RouteMode}}</td></tr>
-    <tr><td>Route table</td><td>{{.Runtime.RouteTableEffective}}{{if ne .Runtime.RouteTableConfigured .Runtime.RouteTableEffective}} <small>(configured: {{.Runtime.RouteTableConfigured}})</small>{{end}}</td></tr>
+    <tr><td>Default IPSet</td><td>{{if .Config.DefaultIPSet}}{{.Config.DefaultIPSet}}{{else}}not configured{{end}}</td></tr>
+    <tr><td>Default route table</td><td>{{.Runtime.RouteTableEffective}}{{if ne .Runtime.RouteTableConfigured .Runtime.RouteTableEffective}} <small>(configured: {{.Runtime.RouteTableConfigured}})</small>{{end}}</td></tr>
     <tr><td>Route IPv4</td><td>{{.Config.RouteIPv4}}</td></tr>
     <tr><td>Route IPv6</td><td>{{.Config.RouteIPv6}}</td></tr>
     <tr><td>Team Cymru prefix lookup</td><td>{{.Config.LookupCIDR}}</td></tr>
@@ -28,7 +29,7 @@
     <tr><td>BGP prefixes</td><td>desired: {{.BGP.DesiredPrefixes}}<br>Loc-RIB: {{.BGP.AnnouncedPrefixes}}</td></tr>
     <tr><td>BGP backend ready</td><td>{{.BGP.Ready}}{{if .BGP.RequireEstablished}} <small>(requires Established)</small>{{end}}</td></tr>
     {{end}}
-  </table>
+  </table></div>
 </div>
 {{template "admin_footer" .}}
 {{end}}

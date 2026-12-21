@@ -51,7 +51,7 @@ func TestSettingsTemplateRendersBGPSettingsWithoutSecret(t *testing.T) {
 		`name="bgp_local_asn" value="65001"`,
 		`name="bgp_peer_address" value="192.0.2.2"`,
 		`configured — blank keeps current`,
-		`href="/settings" class="active"`,
+		`href="/settings" class="nav-link active"`,
 		`name="return" value="/settings"`,
 	} {
 		if !strings.Contains(html, want) {
@@ -88,7 +88,7 @@ func TestRuntimeTemplateContainsOnlyRuntimeContent(t *testing.T) {
 	for _, want := range []string{
 		`<h2>Runtime</h2>`,
 		`Loc-RIB: 2`,
-		`href="/" class="active"`,
+		`href="/" class="nav-link active"`,
 		`action="/reload"`,
 		`action="/routes/reload"`,
 		`href="/statistics"`,
@@ -185,7 +185,7 @@ func TestStatsTemplateRendersBGPStatus(t *testing.T) {
 	if footerIndex < 0 {
 		t.Fatal("statistics HTML is missing the shared footer")
 	}
-	for _, action := range []string{`<details class="reload-menu">`, `<summary>Reload</summary>`, `action="/reload"`, `action="/routes/reload"`, `action="/record/sources/refresh"`, `href="/statistics" class="active">Statistics</a>`} {
+	for _, action := range []string{`<details class="reload-menu">`, `<summary class="btn btn-outline-secondary btn-sm">Reload</summary>`, `action="/reload"`, `action="/routes/reload"`, `action="/record/sources/refresh"`, `href="/statistics" class="nav-link active" aria-current="page">Statistics</a>`} {
 		index := strings.Index(html, action)
 		if index < 0 || index > headerEnd {
 			t.Fatalf("%q is not located in the header", action)

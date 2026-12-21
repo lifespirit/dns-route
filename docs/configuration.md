@@ -31,7 +31,8 @@ Settings are stored in the `settings(key, value)` table. Boolean values accept `
 | `wg_gateway_v4` | empty | Required IPv4 next hop for kernel routes created from A answers. |
 | `wg_gateway_v6` | empty | Optional IPv6 next hop. When empty, IPv6 routes are installed as device-only routes. |
 | `route_mode` | `kernel` | `kernel`, `bgp`, or `kernel+bgp`. |
-| `route_table` | `0` | Linux route table. `0` is interpreted as main table `254`. |
+| `default_route_table` | `0` | Linux route table. `0` is interpreted as main table `254`. |
+| `default_ipset` | empty | Default base name for IPSet domain rules. |
 | `route_ipv4` | `true` | Create/announce routes from A answers. |
 | `route_ipv6` | `true` | Create/announce routes from AAAA answers. |
 | `local_record_ttl` | `60` | Default TTL for local records whose stored TTL is `0`. Must be non-negative. |
@@ -53,7 +54,7 @@ Settings are stored in the `settings(key, value)` table. Boolean values accept `
 
 #### `kernel`
 
-Routes are installed in the selected Linux route table with `netlink.RouteReplace`.
+Routes are installed in the selected Linux route table with `netlink.RouteAdd`.
 
 - IPv4 requires `wg_interface` and `wg_gateway_v4`.
 - IPv6 requires `wg_interface`; `wg_gateway_v6` is optional.
@@ -303,3 +304,26 @@ Important metric groups include:
 - HTTP external sources can change routing and local DNS behavior. Use HTTPS or trusted local files, restrict filesystem permissions, and control who can change source locations.
 - DoT and DoH validate certificates. There is currently no separate custom CA or insecure-skip-verify setting.
 - Direct SQLite edits bypass form-level validation until the configuration is loaded.
+
+### Per-domain routing type
+
+Each pattern has exactly one routing type (`route` or `ipset`) and an optional target. Empty targets inherit the corresponding global setting. Existing rows remain `route`; the previous `route_table` key is migrated to `default_route_table`.
+
+- `route`: use the default or the explicit Linux table number (0 means main/254), with the existing globally configured gateways and interface. In kernel+bgp mode the default-table DNS snapshot and DNS-owned routes (protocol 197) from additional tables are mirrored to BGP. Policy routes (protocol 196) are excluded and their announcements remain controlled by announce_bgp; in BGP-only mode the local table is not applicable.
+- `ipset`: use the default or explicit IPSet base name. IPv4 uses the base unchanged, IPv6 uses the base plus `6`. Base names are limited to 30 characters. An empty default is allowed if every IPSet rule has an explicit target.
+- Configured hash:ip sets with timeouts are created on startup/config reload and retried every five seconds when unavailable. Existing compatible sets are preserved. Addresses are inserted before DNS answers via Netlink with the DNS remaining TTL.
+- iptables, fwmark, policy rules and zapret2 are external to dns-route. IPSet actions never create kernel or BGP routes. Old kernel routes are not automatically removed when changing a policy, because other domains may share them; remove conflicting routes manually.
+- The most specific matching pattern wins; persistent rows override identical external patterns.
+
+The Special domains web page searches persistent patterns across all pages: plain text matches a case-insensitive substring, and expressions enclosed in slashes use Go RE2 (for example `/googlevideo\.com$/`). The filter survives pagination and row mutations. External CSV sources are managed separately.
+
+CSV accepts the legacy one-column format or `domain,routing_type,routing_target`:
+
+```csv
+youtube.com,ipset,
+googlevideo.com,ipset,zapret
+example.com,route,202
+other.example
+```
+
+DNS routes use exclusive RouteAdd, preventing replacement of static policy or foreign routes. Exact collisions in additional tables fail without changing the existing route.
