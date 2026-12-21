@@ -36,6 +36,8 @@ body { min-height: 100vh; display: flex; flex-direction: column; background: var
 .checkbox-field { padding: .5rem 0; white-space: nowrap; }
 form.inline { display: inline-flex; gap: .5rem; align-items: center; flex-wrap: wrap; margin: 0; }
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-top: .9rem; }
+.entry-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.entry-toolbar [aria-expanded="true"]::after { transform: rotate(180deg); }
 .disclosure { margin: .25rem 0 .75rem; }
 .disclosure > summary, .reload-menu > summary { cursor: pointer; list-style: none; width: fit-content; }
 .disclosure > summary::-webkit-details-marker, .reload-menu > summary::-webkit-details-marker { display: none; }
@@ -63,8 +65,8 @@ form.inline { display: inline-flex; gap: .5rem; align-items: center; flex-wrap: 
 .site-footer { padding: .9rem 1.5rem; border-top: 1px solid; }
 .footer-inner { width: min(1500px, 100%); margin: 0 auto; }
 .footer-links { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem; font-size: .875rem; }
-.search-row { display: flex; flex-wrap: wrap; align-items: end; gap: .5rem; margin-top: 1rem; }
-.search-row .search-field { flex: 1 1 15rem; max-width: 32rem; }
+.search-row { display: flex; flex-wrap: wrap; align-items: end; gap: .5rem; width: 100%; margin-top: 1rem; }
+.search-row .search-field { flex: 1 1 15rem; min-width: 0; }
 .pagination-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .75rem; margin-top: .9rem; font-size: .875rem; }
 .pagination-links { display: flex; align-items: center; gap: .35rem; }
 .policy-edit { display: grid; grid-template-columns: minmax(6.5rem, .65fr) minmax(9rem, 1fr) auto; align-items: center; gap: .5rem; }

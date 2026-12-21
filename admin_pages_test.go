@@ -77,9 +77,14 @@ func TestDNSRecordsPageUsesFilePickerAndUnifiedSourceBlock(t *testing.T) {
 		t.Fatal(err)
 	}
 	html := out.String()
+	assertEntryToolbar(t, html, "record", "Add record")
+	if strings.Contains(html, "Import replaces every persistent A/AAAA record") {
+		t.Fatal("standalone CSV helper text should not be rendered")
+	}
 	for _, expected := range []string{
 		`form="record-add-form">Add record`,
-		`<summary class="btn btn-outline-primary btn-sm">Add record</summary>`,
+		`aria-controls="record-add-panel" onclick="toggleEntryForm(this)">Add record</button>`,
+		`id="record-add-panel" hidden`,
 		`id="record-import-file"`,
 		`document.getElementById('record-import-file').click()`,
 		`onchange="if (this.files.length) this.form.submit()"`,
@@ -120,5 +125,28 @@ func TestDNSRecordsPageUsesFilePickerAndUnifiedSourceBlock(t *testing.T) {
 	}
 	if footerIndex < 0 || strings.Index(html[footerIndex:], `action="/record/sources/refresh"`) >= 0 {
 		t.Fatal("Reload sources action unexpectedly remains in the footer")
+	}
+}
+
+func assertEntryToolbar(t *testing.T, html, kind, addLabel string) {
+	t.Helper()
+	start := strings.Index(html, `<div class="entry-toolbar"`)
+	if start < 0 {
+		t.Fatal("entry toolbar is missing")
+	}
+	end := strings.Index(html[start:], "</div>")
+	if end < 0 {
+		t.Fatal("entry toolbar is not closed")
+	}
+	toolbar := html[start : start+end]
+	add := strings.Index(toolbar, ">"+addLabel+"</button>")
+	importCSV := strings.Index(toolbar, ">Import CSV</button>")
+	exportCSV := strings.Index(toolbar, ">Export CSV</button>")
+	if add < 0 || importCSV <= add || exportCSV <= importCSV {
+		t.Fatalf("add/import/export are not grouped in order: %s", toolbar)
+	}
+	panel := strings.Index(html, `id="`+kind+`-add-panel" hidden`)
+	if panel <= start+end {
+		t.Fatal("add form should expand below the toolbar")
 	}
 }

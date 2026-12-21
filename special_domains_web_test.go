@@ -151,8 +151,13 @@ func TestSpecialDomainSearchTemplate(t *testing.T) {
 	if err := templates.ExecuteTemplate(&out, "special_domains.html.tmpl", data); err != nil {
 		t.Fatal(err)
 	}
+	assertEntryToolbar(t, out.String(), "special", "Add special domain")
+	if strings.Contains(out.String(), "Each CSV row contains a domain") {
+		t.Fatal("standalone CSV helper text should not be rendered")
+	}
 	for _, want := range []string{
-		`<summary class="btn btn-outline-primary btn-sm">Add special domain</summary>`,
+		`aria-controls="special-add-panel" onclick="toggleEntryForm(this)">Add special domain</button>`,
+		`id="special-add-panel" hidden`,
 		`id="special-domain-search"`,
 		`name="q" value="google"`,
 		`href="/special-domains?page=2&amp;q=google"`,

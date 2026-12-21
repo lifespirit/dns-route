@@ -3,28 +3,25 @@
 {{$return := .RecordReturnURL}}
 <div class="card">
   <h2>DNS records</h2>
-  <details class="disclosure">
-    <summary class="btn btn-outline-primary btn-sm">Add record</summary>
-    <div class="disclosure-panel entry-form">
-      <form id="record-add-form" method="post" action="/record/add">
-        <input type="hidden" name="return" value="{{$return}}">
-        <div class="field-row"><label for="record-name" class="form-label">Domain name</label><input id="record-name" class="form-control" type="text" name="name" placeholder="example.com or *.example.com" required></div>
-        <div class="field-row"><label for="record-type" class="form-label">Type</label><select id="record-type" class="form-select" name="type"><option value="A">A</option><option value="AAAA">AAAA</option></select></div>
-        <div class="field-row"><label for="record-value" class="form-label">Value</label><div class="field-control"><input id="record-value" class="form-control" type="text" name="value" placeholder="10.0.0.1, 2001:db8::1"><div class="form-text">Empty value means NODATA.</div></div></div>
-        <div class="field-row"><label for="record-ttl" class="form-label">TTL</label><input id="record-ttl" class="form-control" type="number" min="0" name="ttl" placeholder="0 (default)"></div>
-        <button class="btn btn-primary" type="submit" form="record-add-form">Add record</button>
-      </form>
-    </div>
-  </details>
-  <div class="actions" aria-label="DNS record actions">
-    <form id="record-import-form" class="inline" method="post" action="/record/import" enctype="multipart/form-data">
+  <div class="entry-toolbar" role="group" aria-label="DNS record actions">
+    <button class="btn btn-outline-primary btn-sm dropdown-toggle" type="button" aria-expanded="false" aria-controls="record-add-panel" onclick="toggleEntryForm(this)">Add record</button>
+    <form id="record-import-form" class="visually-hidden" method="post" action="/record/import" enctype="multipart/form-data">
       <input type="hidden" name="return" value="{{$return}}">
       <input id="record-import-file" class="visually-hidden" type="file" name="file" accept=".csv,text/csv,text/plain" required onchange="if (this.files.length) this.form.submit()">
     </form>
-    <button class="btn btn-outline-secondary" type="button" onclick="document.getElementById('record-import-file').click()">Import CSV</button>
-    <form class="inline" method="get" action="/record/export"><button class="btn btn-outline-secondary" type="submit">Export CSV</button></form>
+    <button class="btn btn-outline-secondary btn-sm" type="button" title="Replace persistent A/AAAA records for names present in the selected CSV" onclick="document.getElementById('record-import-file').click()">Import CSV</button>
+    <form class="inline" method="get" action="/record/export"><button class="btn btn-outline-secondary btn-sm" type="submit" title="Download persistent database records">Export CSV</button></form>
   </div>
-  <p><small>Import replaces every persistent A/AAAA record for each name present in the selected file. Export downloads the persistent database records only.</small></p>
+  <div class="disclosure-panel entry-form" id="record-add-panel" hidden>
+    <form id="record-add-form" method="post" action="/record/add">
+      <input type="hidden" name="return" value="{{$return}}">
+      <div class="field-row"><label for="record-name" class="form-label">Domain name</label><input id="record-name" class="form-control" type="text" name="name" placeholder="example.com or *.example.com" required></div>
+      <div class="field-row"><label for="record-type" class="form-label">Type</label><select id="record-type" class="form-select" name="type"><option value="A">A</option><option value="AAAA">AAAA</option></select></div>
+      <div class="field-row"><label for="record-value" class="form-label">Value</label><div class="field-control"><input id="record-value" class="form-control" type="text" name="value" placeholder="10.0.0.1, 2001:db8::1"><div class="form-text">Empty value means NODATA.</div></div></div>
+      <div class="field-row"><label for="record-ttl" class="form-label">TTL</label><input id="record-ttl" class="form-control" type="number" min="0" name="ttl" placeholder="0 (default)"></div>
+      <button class="btn btn-primary" type="submit" form="record-add-form">Add record</button>
+    </form>
+  </div>
 
   <form method="get" action="/dns-records" class="search-row">
     <label class="search-field form-label mb-0">Search domains

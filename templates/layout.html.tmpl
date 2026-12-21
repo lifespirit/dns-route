@@ -2,6 +2,16 @@
 <link rel="stylesheet" href="/assets/bootstrap.min.css">
 <link rel="stylesheet" href="/assets/admin.css">
 <script>
+function toggleEntryForm(button) {
+  var panel = document.getElementById(button.getAttribute("aria-controls"));
+  if (!panel) return;
+  panel.hidden = !panel.hidden;
+  button.setAttribute("aria-expanded", String(!panel.hidden));
+  if (!panel.hidden) {
+    var firstField = panel.querySelector("input:not([type=hidden]), select, textarea");
+    if (firstField) firstField.focus();
+  }
+}
 (function () {
   var scheme = window.matchMedia("(prefers-color-scheme: dark)");
   function applyTheme() { document.documentElement.setAttribute("data-bs-theme", scheme.matches ? "dark" : "light"); }
