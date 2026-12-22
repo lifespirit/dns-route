@@ -64,6 +64,8 @@ func (m *IPSetManager) ensure(name string, family uint8) error {
 
 func (m *IPSetManager) reconcile(cfg *Config) {
 	if cfg == nil { return }
+	// Keep both named sets available for firewall rules even when one
+	// address family is disabled. Only DNS-driven insertions are gated.
 	for _, base := range cfg.ipsetBases() {
 		for _, v6 := range []bool{false,true} {
 			family := uint8(unix.AF_INET)
@@ -128,16 +130,16 @@ func (a *App) routeTableForName(name string, cfg *Config) int {
 func (a *App) applyIPSetAnswer(name string, qtype uint16, answers []dns.RR, cfg *Config) error {
 	p, ok := cfg.domainPolicy(name)
 	if !ok || p.Type != domainIPSet { return nil }
-	if qtype != dns.TypeA && qtype != dns.TypeAAAA { return nil }
+	if !a.routeEnabledForQuestion(qtype, cfg) { return nil }
 	if a.ipsetMgr == nil { return fmt.Errorf("ipset manager not initialized") }
 	base := p.ipset(cfg)
 	for _, rr := range answers {
 		var ip net.IP
 		switch record := rr.(type) {
 		case *dns.A:
-			if qtype == dns.TypeA { ip = record.A }
+			if qtype == dns.TypeA { ip = record.A.To4() }
 		case *dns.AAAA:
-			if qtype == dns.TypeAAAA { ip = record.AAAA }
+			if qtype == dns.TypeAAAA && record.AAAA.To4() == nil { ip = record.AAAA.To16() }
 		}
 		if ip == nil { continue }
 		if err := a.ipsetMgr.Add(base, ip, rr.Header().Ttl); err != nil { return err }

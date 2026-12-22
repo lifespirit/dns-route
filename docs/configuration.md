@@ -33,8 +33,8 @@ Settings are stored in the `settings(key, value)` table. Boolean values accept `
 | `route_mode` | `kernel` | `kernel`, `bgp`, or `kernel+bgp`. |
 | `default_route_table` | `0` | Linux route table. `0` is interpreted as main table `254`. |
 | `default_ipset` | empty | Default base name for IPSet domain rules. |
-| `route_ipv4` | `true` | Create/announce routes from A answers. |
-| `route_ipv6` | `true` | Create/announce routes from AAAA answers. |
+| `route_ipv4` | `true` | Create/announce routes or populate IPv4 IPSet entries from A answers. |
+| `route_ipv6` | `true` | Create/announce routes or populate IPv6 IPSet entries from AAAA answers. |
 | `local_record_ttl` | `60` | Default TTL for local records whose stored TTL is `0`. Must be non-negative. |
 | `lookup_cidr` | `true` | Query Team Cymru DNS TXT for a covering prefix. The name is retained for compatibility. |
 | `reply_before_route` | `false` | Reply immediately and create routes asynchronously instead of waiting for route installation. |
@@ -312,6 +312,7 @@ Each pattern has exactly one routing type (`route` or `ipset`) and an optional t
 - `route`: use the default or the explicit Linux table number (0 means main/254), with the existing globally configured gateways and interface. In kernel+bgp mode the default-table DNS snapshot and DNS-owned routes (protocol 197) from additional tables are mirrored to BGP. Policy routes (protocol 196) are excluded and their announcements remain controlled by announce_bgp; in BGP-only mode the local table is not applicable.
 - `ipset`: use the default or explicit IPSet base name. IPv4 uses the base unchanged, IPv6 uses the base plus `6`. Base names are limited to 30 characters. An empty default is allowed if every IPSet rule has an explicit target.
 - Configured hash:ip sets with timeouts are created on startup/config reload and retried every five seconds when unavailable. Existing compatible sets are preserved. Addresses are inserted before DNS answers via Netlink with the DNS remaining TTL.
+- Both domain routing types respect `route_ipv4` and `route_ipv6`. Disabling a family stops IPSet insertions and TTL refreshes for that family without suppressing DNS answers. Both configured set names remain available for firewall rules; existing entries expire normally rather than being flushed.
 - iptables, fwmark, policy rules and zapret2 are external to dns-route. IPSet actions never create kernel or BGP routes. Old kernel routes are not automatically removed when changing a policy, because other domains may share them; remove conflicting routes manually.
 - The most specific matching pattern wins; persistent rows override identical external patterns.
 
