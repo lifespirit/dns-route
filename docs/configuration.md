@@ -318,7 +318,7 @@ Each pattern has exactly one routing type (`route` or `ipset`) and an optional t
 - **Only `hash:net` is supported.** An existing `hash:ip` set is rejected rather than modified or silently used in host mode. Before upgrading, convert both configured sets to `hash:net` in `/etc/ipset.conf` and reboot or recreate them during maintenance; preserve family, name and members. The daemon never destroys or flushes a set. Existing timed `hash:net` sets are accepted and their managed entries are made permanent with `timeout 0`. Use dedicated sets because existing members are adopted. Toggling Cymru never changes set names or types.
 - DNS-owned kernel routes (protocol 197) take precedence over IPSet coverage. Partial overlaps are split into CIDR fragments so only the covered part is excluded. Default routes, unrelated static/policy routes and BGP-only announcements do not suppress addresses. The precedence is global across configured IPSet names; ensure the relevant routing policy selects the intended table for the clients concerned.
 - When a special-domain changes type/target, addresses observed through DNS are migrated to the destination first; the old target is removed only if no other known domain needs it. Domain attribution is process-local; preexisting entries without known attribution are not deleted blindly. If destination installation fails, the old entry is retained and the error logged.
-- Manual deletion of an actual kernel route or IPSet member is detected by the 5-second state check or **Reload routing**. Stale DNS, address/prefix caches and queued operations are invalidated, and a manually deleted route does not restore suppressed IPSet coverage. A fresh DNS answer may discover it again. Delete the actual aggregate CIDR rather than an absent host prefix.
+- Manual deletion of a kernel route is detected by Netlink notifications (with a periodic snapshot fallback); IPSet member removal is detected by the five-second state check or **Reload routing**. Stale DNS, address/prefix caches and queued operations are invalidated, and a manually deleted route does not restore suppressed IPSet coverage. A fresh DNS answer may discover it again. Delete the actual aggregate CIDR rather than an absent host prefix.
 - iptables, fwmark, policy rules and zapret2 are external to dns-route. IPSet actions never create kernel or BGP routes. Old routes without known domain attribution may be removed manually.
 - The most specific matching pattern wins; persistent rows override identical external patterns.
 
@@ -346,6 +346,21 @@ DNS routes use exclusive RouteAdd, preventing replacement of static policy or fo
 | `-route-workers` | `16` | Concurrent route operations |
 | `-route-queue-size` | `4096` | Asynchronous route queue capacity |
 | `-upstream-timeout` | `0` | Total failover budget (0 = no extra deadline) |
+| `-route-resync-interval` | `60s` | Full kernel snapshot interval with route notifications; 0 returns to five-second polling |
+| `-dns-max-inflight` | `4096` | Active DNS handlers; 0 unlimited |
+| `-dns-max-forward-inflight` | `512` | Unique client upstream misses; 0 unlimited |
+| `-dns-max-routing-inflight` | `512` | Special-domain handlers waiting for routing; 0 unlimited |
+| `-upstream-adaptive` | `false` | Prefer low RTT within an equal-priority group |
+| `-upstream-hedge-delay` | `0` | Delay before racing an equal-priority backup; 0 disables |
+| `-upstream-hedge-max` | `128` | Global cap on active upstream races including canceled losers |
 | `-pprof` | `disabled` | Optional profiling; e.g. 127.0.0.1:6060 |
 
-Ordinary DNS requests do not wait for the routing reconciliation lock. Identical standard DNS requests and Cymru lookups are coalesced; client-specific EDNS and TSIG requests are not shared. TCP/DoT reuse connections; UDP retains a fresh random source port for each request. Negative responses are cached according to SOA TTL. Cymru successes expire after 30 minutes, temporary fallbacks after 30 seconds. External kernel/IPSet changes are still detected every five seconds. New `dns_route_*_duration_seconds` histograms expose latency, with additional cache, coalescing and connection-reuse counters.
+Ordinary DNS requests do not wait for the routing reconciliation lock. Identical standard DNS requests and Cymru lookups are coalesced; client-specific EDNS and TSIG requests are not shared. TCP/DoT reuse connections; UDP retains a fresh random source port for each request. Negative responses are cached according to SOA TTL. Cymru successes expire after 30 minutes, temporary fallbacks after 30 seconds. Kernel route changes trigger a debounced (250 ms) refresh of affected tables. A complete snapshot is taken every 60 seconds by default; if notifications fail, five-second polling is restored. IPSet members are still checked every five seconds. New `dns_route_*_duration_seconds` histograms expose latency, with additional cache, coalescing and connection-reuse counters.
+
+Admission limits return SERVFAIL rather than growing an unbounded work queue; cache hits and local answers do not consume upstream slots. With adaptation and hedging disabled the previous failover order is preserved. Hedge attempts are sent only for standard queries to equal-priority servers; cancellation of a losing attempt is not a failure. IPSet multi-entry mutations use Netlink ADT; a failed batch is replayed with idempotent single operations.
+
+Run the local UDP load test with a mock upstream (QPS, p50/p95/p99, CPU, RSS, failures):
+
+```bash
+DNS_ROUTE_LOAD_TEST=1 go test -run '^TestDNSLoopbackLoad$' -v -count=1
+```

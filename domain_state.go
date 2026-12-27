@@ -6,6 +6,7 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -94,13 +95,11 @@ func (a *App) clearRoutingCaches(removed []netip.Prefix) {
 	if len(removed) == 0 {
 		return
 	}
+	index := newOverlapIndex(removed)
 	a.domainMu.Lock()
 	for key, binding := range a.domainBindings {
-		for _, p := range removed {
-			if p.Contains(key.addr) || (binding.prefix.IsValid() && prefixesOverlap(binding.prefix, p)) {
-				delete(a.domainBindings, key)
-				break
-			}
+		if index.exact.covers(netip.PrefixFrom(key.addr, key.addr.BitLen())) || index.overlaps(binding.prefix) {
+			delete(a.domainBindings, key)
 		}
 	}
 	a.domainMu.Unlock()
@@ -128,10 +127,19 @@ func (a *App) migrateDomainBindings(ctx context.Context, oldCfg, cfg *Config, ol
 	if oldCfg == nil || cfg == nil || a.routeMgr == nil || a.ipsetMgr == nil {
 		return
 	}
-	a.cymruState().clear()
+	// The shared resolver is valid across changes of target type. Only a
+	// changed upstream configuration needs to discard its previous results.
+	if oldCfg.defaultPolicy.CacheKey != cfg.defaultPolicy.CacheKey {
+		a.cymruState().clear()
+	}
 	bindings := a.routeBindings()
-	var oldSets []domainBinding
-	var release []RouteIntent
+	type migration struct {
+		key    domainAddress
+		old    domainBinding
+		policy DomainPolicy
+	}
+	var moves []migration
+	lookupIPs := make(map[netip.Addr]bool)
 	for key, old := range bindings {
 		p, ok := cfg.domainPolicy(key.name)
 		if !ok || (!cfg.RouteIPv4 && key.addr.Is4()) || (!cfg.RouteIPv6 && key.addr.Is6()) {
@@ -145,23 +153,92 @@ func (a *App) migrateDomainBindings(ctx context.Context, oldCfg, cfg *Config, ol
 				continue
 			}
 		}
+		moves = append(moves, migration{key, old, p})
+		if (p.Type == domainIPSet && cfg.IPSetLookupCIDR) || (p.Type == domainRoute && cfg.LookupCIDR && a.routeMgr.prefixResolver != nil) {
+			lookupIPs[key.addr] = true
+		}
+	}
+	if len(moves) == 0 {
+		return
+	}
+	// Bound parallel resolution by the same global Cymru limiter. Resolve each
+	// distinct address once before touching the destination membership.
+	resolved := a.resolveMigrationPrefixes(ctx, lookupIPs)
+	oldRouteIndex := make(map[int]prefixIndex)
+	for _, route := range oldRoutes {
+		if oldRouteIndex[route.Table] == nil {
+			oldRouteIndex[route.Table] = make(prefixIndex)
+		}
+		oldRouteIndex[route.Table][route.Prefix.Masked()] = struct{}{}
+	}
+	// Batch destination installs by set and family. Do not remove any
+	// source until every attempted installation has a known result.
+	type setFamily struct {
+		set string
+		v6  bool
+	}
+	groups := make(map[setFamily][]migration)
+	for _, move := range moves {
+		if move.policy.Type == domainIPSet {
+			k := setFamily{move.policy.ipset(cfg), move.key.addr.Is6()}
+			groups[k] = append(groups[k], move)
+		}
+	}
+	installErrors := make(map[domainAddress]error)
+	migrationPrefix := func(addr netip.Addr) netip.Prefix {
+		if cfg.IPSetLookupCIDR {
+			if r, ok := resolved[addr]; ok {
+				return r.Prefix
+			}
+		}
+		return hostPrefixResolution(addr).Prefix
+	}
+	for group, list := range groups {
+		for len(list) > 0 {
+			n := min(len(list), ipsetBatchSize)
+			chunk := list[:n]
+			list = list[n:]
+			addresses := make([]netip.Addr, n)
+			prefixes := make([]netip.Prefix, n)
+			for i, move := range chunk {
+				addresses[i] = move.key.addr
+				prefixes[i] = migrationPrefix(move.key.addr)
+			}
+			if err := a.ipsetMgr.AddAddresses(group.set, addresses, prefixes); err != nil {
+				// Recover attribution for each successful member, even if part of
+				// the batch failed. A failed destination always retains its old owner.
+				for i, move := range chunk {
+					_, memberErr := a.ipsetMgr.AddAddress(group.set, addresses[i], prefixes[i])
+					if memberErr != nil {
+						installErrors[move.key] = memberErr
+					}
+				}
+			}
+		}
+	}
+	type setPrefix struct {
+		set    string
+		prefix netip.Prefix
+	}
+	oldSets := make(map[setPrefix]bool)
+	release := make(map[observedRouteKey]RouteIntent)
+	for _, move := range moves {
+		key, old, p := move.key, move.old, move.policy
 		var next domainBinding
 		var err error
 		switch p.Type {
 		case domainIPSet:
-			prefix := a.resolveIPSetPrefix(ctx, cfg, key.addr)
-			var actual netip.Prefix
-			actual, err = a.ipsetMgr.AddAddress(p.ipset(cfg), key.addr, prefix)
-			next = domainBinding{kind: domainIPSet, set: p.ipset(cfg), prefix: actual}
+			err = installErrors[key]
+			next = domainBinding{kind: domainIPSet, set: p.ipset(cfg), prefix: migrationPrefix(key.addr)}
 		case domainRoute:
-			resolved := hostPrefixResolution(key.addr)
-			if cfg.LookupCIDR && a.routeMgr.prefixResolver != nil {
-				if candidate, e := a.resolveCymru(ctx, a.routeMgr.prefixResolver, key.addr); e == nil {
-					resolved = candidate
+			r := hostPrefixResolution(key.addr)
+			if cfg.LookupCIDR {
+				if candidate, ok := resolved[key.addr]; ok {
+					r = candidate
 				}
 			}
-			_, err = a.routeMgr.ensureBackends(ctx, RouteIntent{IP: key.addr, Prefix: resolved.Prefix, ResolvedBy: resolved.Source, Table: p.table(cfg)})
-			next = domainBinding{kind: domainRoute, table: p.table(cfg), prefix: resolved.Prefix}
+			_, err = a.routeMgr.ensureBackends(ctx, RouteIntent{IP: key.addr, Prefix: r.Prefix, ResolvedBy: r.Source, Table: p.table(cfg)})
+			next = domainBinding{kind: domainRoute, table: p.table(cfg), prefix: r.Prefix}
 		}
 		if err != nil {
 			log.Printf("DOMAIN_MIGRATION_ERROR domain=%s ip=%s from=%s to=%s error=%v", key.name, key.addr, old.kind, p.Type, err)
@@ -170,48 +247,59 @@ func (a *App) migrateDomainBindings(ctx context.Context, oldCfg, cfg *Config, ol
 		a.rememberDomainBinding(key.name, key.addr, next)
 		bindings[key] = next
 		if old.kind == domainIPSet && old.prefix.IsValid() && (old.set != next.set || old.prefix != next.prefix || old.kind != next.kind) {
-			oldSets = append(oldSets, old)
+			oldSets[setPrefix{old.set, old.prefix}] = true
 		}
 		if old.kind == domainRoute {
-			for _, route := range oldRoutes {
-				if route.Table == old.table && route.Prefix.Contains(key.addr) {
-					release = append(release, route)
-				}
+			for _, p := range oldRouteIndex[old.table].covering(key.addr) {
+				release[observedRouteKey{old.table, p}] = RouteIntent{IP: p.Addr(), Prefix: p, Table: old.table, ResolvedBy: PrefixSourceKernel}
 			}
 		}
 	}
-	// Recheck references after all destination installations.
-	for _, old := range oldSets {
-		shared := false
-		for _, other := range bindings {
-			if other.kind == domainIPSet && other.set == old.set && other.prefix == old.prefix {
-				shared = true
-				break
+	// Index candidates, then do a single pass over remaining domain owners,
+	// eliminating the previous O(moves*bindings) release scan.
+	candidateIndex := make(map[int]prefixIndex)
+	for key := range release {
+		table := key.table
+		if cfg.RouteMode == RouteModeBGP {
+			table = 0
+		}
+		if candidateIndex[table] == nil {
+			candidateIndex[table] = make(prefixIndex)
+		}
+		candidateIndex[table][key.prefix] = struct{}{}
+	}
+	keptRoutes := make(map[observedRouteKey]bool)
+	for d, other := range bindings {
+		if other.kind == domainIPSet {
+			delete(oldSets, setPrefix{other.set, other.prefix})
+		}
+		if other.kind == domainRoute {
+			table := other.table
+			if cfg.RouteMode == RouteModeBGP {
+				table = 0
+			}
+			for _, p := range candidateIndex[table].covering(d.addr) {
+				keptRoutes[observedRouteKey{table, p}] = true
 			}
 		}
-		if !shared {
-			if err := a.ipsetMgr.RemovePrefix(old.set, old.prefix); err != nil {
-				log.Printf("DOMAIN_MIGRATION_IPSET_ERROR set=%s prefix=%s error=%v", old.set, old.prefix, err)
-			}
+	}
+	// Remove obsolete members in one reconciliation per destination set.
+	obsolete := make(map[string][]netip.Prefix)
+	for old := range oldSets {
+		obsolete[old.set] = append(obsolete[old.set], old.prefix)
+	}
+	for set, prefixes := range obsolete {
+		if err := a.ipsetMgr.RemovePrefixes(set, prefixes); err != nil {
+			log.Printf("DOMAIN_MIGRATION_IPSET_ERROR set=%s count=%d error=%v", set, len(prefixes), err)
 		}
 	}
 	var remove []RouteIntent
-	seen := map[string]bool{}
-	for _, old := range release {
-		key := routeTargetKey(old.Prefix.String(), old.Table)
-		if seen[key] {
-			continue
+	for key, route := range release {
+		if cfg.RouteMode == RouteModeBGP {
+			key.table = 0
 		}
-		seen[key] = true
-		shared := false
-		for d, other := range bindings {
-			if other.kind == domainRoute && (other.table == old.Table || cfg.RouteMode == RouteModeBGP) && old.Prefix.Contains(d.addr) {
-				shared = true
-				break
-			}
-		}
-		if !shared {
-			remove = append(remove, old)
+		if !keptRoutes[key] {
+			remove = append(remove, route)
 		}
 	}
 	if len(remove) > 0 {
@@ -221,12 +309,57 @@ func (a *App) migrateDomainBindings(ctx context.Context, oldCfg, cfg *Config, ol
 	}
 }
 
-func (a *App) pollRoutingState() {
+func (a *App) resolveMigrationPrefixes(ctx context.Context, ips map[netip.Addr]bool) map[netip.Addr]PrefixResolution {
+	results := make(map[netip.Addr]PrefixResolution, len(ips))
+	if len(ips) == 0 {
+		return results
+	}
+	workers := a.cymruWorkers
+	if workers <= 0 {
+		workers = 32
+	}
+	workers = min(workers, len(ips))
+	resolver := PrefixResolver(NewCymruPrefixResolver(a.lookupCymruTXT))
+	if a.routeMgr.prefixResolver != nil {
+		resolver = a.routeMgr.prefixResolver
+	}
+	jobs := make(chan netip.Addr)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for addr := range jobs {
+				if r, err := a.resolveCymru(ctx, resolver, addr); err == nil {
+					mu.Lock()
+					results[addr] = r
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+send:
+	for addr := range ips {
+		select {
+		case jobs <- addr:
+		case <-ctx.Done():
+			break send
+		}
+	}
+	close(jobs)
+	wg.Wait()
+	return results
+}
+
+func (a *App) pollRoutingState() { a.pollRoutingStateWithKernel(true) }
+
+func (a *App) pollRoutingStateWithKernel(refreshKernel bool) {
 	a.routeConfigMu.Lock()
 	defer a.routeConfigMu.Unlock()
 	ctx, cancel := context.WithTimeout(a.context(), routeOperationTimeout)
 	defer cancel()
-	if a.routeMgr != nil {
+	if refreshKernel && a.routeMgr != nil {
 		start := time.Now()
 		if err := a.routeMgr.refreshObservedRoutes(ctx); err != nil {
 			log.Printf("ROUTING_STATE_REFRESH_ERROR error=%v", err)
@@ -358,14 +491,32 @@ func (rm *RouteManager) syncIPSetRouteAdditionLocked(route RouteIntent) error {
 	return rm.app.ipsetMgr.addRoutePrefixes(added)
 }
 func (rm *RouteManager) refreshObservedRoutes(ctx context.Context) error {
+	return rm.refreshObservedRouteTables(ctx, nil)
+}
+
+// nil tables forces a complete snapshot; otherwise refresh just dirty tables.
+func (rm *RouteManager) refreshObservedRouteTables(ctx context.Context, tables map[int]bool) error {
 	rm.backendMu.Lock()
 	defer rm.backendMu.Unlock()
 	kernel, ok := rm.backendByName(KernelRouteBackendName).(*KernelRouteBackend)
 	if !ok {
 		return nil
 	}
-	if err := kernel.Reload(ctx); err != nil {
-		return err
+	if tables == nil {
+		if err := kernel.Reload(ctx); err != nil {
+			return err
+		}
+	} else {
+		for table := range tables {
+			if b := kernel.tableBackend(table); b != nil {
+				b.updateMu.Lock()
+				err := b.reloadSelf(ctx)
+				b.updateMu.Unlock()
+				if err != nil {
+					return err
+				}
+			}
+		}
 	}
 	next := routeIntentMap(kernel.ManagedRouteIntents())
 	rm.observedMu.Lock()
@@ -378,9 +529,7 @@ func (rm *RouteManager) refreshObservedRoutes(ctx context.Context) error {
 	rm.observedRoutes = next
 	rm.observedMu.Unlock()
 	if rm.app.ipsetMgr != nil {
-		for _, p := range lost {
-			rm.app.ipsetMgr.forgetCoverage(p)
-		}
+		rm.app.ipsetMgr.forgetCoverages(lost)
 	}
 	rm.app.clearRoutingCaches(lost)
 	if len(lost) > 0 {
@@ -398,10 +547,8 @@ func (rm *RouteManager) removeMigratedRoutes(ctx context.Context, remove []Route
 	rm.backendMu.Lock()
 	defer rm.backendMu.Unlock()
 	if kernel, ok := rm.backendByName(KernelRouteBackendName).(*KernelRouteBackend); ok {
-		for _, route := range remove {
-			if err := kernel.DeleteManaged(ctx, route); err != nil {
-				return err
-			}
+		if err := kernel.DeleteManagedBatch(ctx, remove); err != nil {
+			return err
 		}
 		if err := kernel.Reload(ctx); err != nil {
 			return err

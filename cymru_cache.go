@@ -57,6 +57,9 @@ func (c *cymruCache) cached(addr netip.Addr, now time.Time) (cymruEntry, bool, u
 func (a *App) resolveCymru(ctx context.Context, resolver PrefixResolver, addr netip.Addr) (PrefixResolution, error) {
 	addr = addr.Unmap()
 	fallback := hostPrefixResolution(addr)
+	if err := ctx.Err(); err != nil {
+		return fallback, err
+	}
 	if resolver == nil || !addr.IsValid() {
 		return fallback, fmt.Errorf("Cymru resolver unavailable")
 	}

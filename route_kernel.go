@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/vishvananda/netlink"
 )
@@ -24,11 +25,13 @@ type kernelRouteOperations struct {
 }
 
 type KernelRouteBackend struct {
-	app *App
-	cfg *Config
-	ops kernelRouteOperations
+	lastEventVersion uint64 // protected by updateMu
+	app              *App
+	cfg              *Config
+	ops              kernelRouteOperations
 
 	updateMu        sync.Mutex // serialize each table live precheck and mutation
+	lastReload      time.Time  // protected by updateMu
 	snapshotMu      sync.RWMutex
 	snapshotIndex   prefixIndex
 	managedIndex    prefixIndex
@@ -132,6 +135,10 @@ func (b *KernelRouteBackend) reloadSelf(ctx context.Context) error {
 		return fmt.Errorf("kernel route config is nil")
 	}
 	table := effectiveRouteTable(cfg.RouteTable)
+	var eventVersion uint64
+	if r := b.app.routeEvents; r != nil {
+		eventVersion = r.tableVersion(table)
+	}
 	routes, err := b.ops.listRoutes(table)
 	if err != nil {
 		return fmt.Errorf("route list filtered: %w", err)
@@ -159,6 +166,8 @@ func (b *KernelRouteBackend) reloadSelf(ctx context.Context) error {
 	b.snapshotIndex = indexPrefixes(prefixes)
 	b.managedIndex = indexPrefixes(managed)
 	b.snapshotMu.Unlock()
+	b.lastReload = time.Now()
+	b.lastEventVersion = eventVersion
 	return nil
 }
 
@@ -249,30 +258,48 @@ func (b *KernelRouteBackend) ManagedRouteIntents() []RouteIntent {
 // Delete only the exact live DNS-owned route; never delete a foreign route
 // that happens to have the same destination.
 func (b *KernelRouteBackend) DeleteManaged(ctx context.Context, intent RouteIntent) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	ops := b.ops
-	if child := b.extra[intent.Table]; child != nil {
-		ops = child.ops
-	}
-	if ops.deleteRoute == nil {
-		return fmt.Errorf("kernel route deletion is not configured")
-	}
-	routes, err := ops.listRoutes(intent.Table)
-	if err != nil {
-		return err
-	}
-	for _, route := range routes {
-		if route.Protocol != dnsRouteProtocol || route.Dst == nil {
-			continue
+	return b.DeleteManagedBatch(ctx, []RouteIntent{intent})
+}
+func (b *KernelRouteBackend) DeleteManagedBatch(ctx context.Context, intents []RouteIntent) error {
+	byTable := make(map[int]prefixIndex)
+	for _, intent := range intents {
+		if byTable[intent.Table] == nil {
+			byTable[intent.Table] = make(prefixIndex)
 		}
-		p, err := netip.ParsePrefix(route.Dst.String())
-		if err != nil || p.Masked() != intent.Prefix.Masked() {
-			continue
+		byTable[intent.Table][intent.Prefix.Masked()] = struct{}{}
+	}
+	for table, prefixes := range byTable {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		if err := ops.deleteRoute(&route); err != nil {
-			return fmt.Errorf("delete DNS route %s from table %d: %w", p, intent.Table, err)
+		ops := b.ops
+		if child := b.extra[table]; child != nil {
+			ops = child.ops
+		}
+		if ops.deleteRoute == nil {
+			return fmt.Errorf("kernel route deletion is not configured")
+		}
+		routes, err := ops.listRoutes(table)
+		if err != nil {
+			return err
+		}
+		for _, route := range routes {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if route.Protocol != dnsRouteProtocol || route.Dst == nil {
+				continue
+			}
+			p, err := netip.ParsePrefix(route.Dst.String())
+			if err != nil {
+				continue
+			}
+			if _, ok := prefixes[p.Masked()]; !ok {
+				continue
+			}
+			if err := ops.deleteRoute(&route); err != nil {
+				return fmt.Errorf("delete DNS route %s from table %d: %w", p, table, err)
+			}
 		}
 	}
 	return nil
@@ -352,7 +379,10 @@ func (b *KernelRouteBackend) ensure(ctx context.Context, route RouteIntent, exac
 	// required prefix is already present, no routing change is required and
 	// existing conntrack state must be left untouched.
 	routeAbsentConfirmed := false
-	if reloadErr := b.reloadSelf(ctx); reloadErr != nil {
+	if events := b.app.routeEvents; events != nil && events.trusted(b) {
+		events.skippedPrechecks.Add(1)
+		routeAbsentConfirmed = true
+	} else if reloadErr := b.reloadSelf(ctx); reloadErr != nil {
 		// Continue trying to install the route, but suppress conntrack reset:
 		// without a successful live precheck we cannot prove that the route did
 		// not already exist.

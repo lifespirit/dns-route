@@ -75,6 +75,7 @@ const (
 )
 
 type upstreamCircuit struct {
+	RTT             time.Duration // EWMA of successful DNS exchanges
 	RawAddr         string
 	ConfiguredProto string
 	Proto           string
@@ -106,6 +107,7 @@ type upstreamCircuitAttempt struct {
 }
 
 type upstreamCircuitSnapshot struct {
+	RTT                 time.Duration
 	RawAddr             string
 	ConfiguredProto     string
 	Proto               string
@@ -157,6 +159,8 @@ type forwardPolicy struct {
 }
 
 type Config struct {
+	compiledRouteTables          []int
+	compiledIPSetBases           []string
 	ListenAddrs                  []string
 	ListenerFreeBind             bool
 	Upstreams                    []string
@@ -299,11 +303,18 @@ type RouteManager struct {
 }
 
 type App struct {
-	db               *sql.DB
-	policyMgr        *policyManager
-	policyFile       string
-	policyFileConfig policyConfig
-	policyDBMu       sync.Mutex
+	dnsMaxInflight                                   int64
+	forwardGate, routingGate                         *admissionGate
+	hedgeSlots                                       chan struct{}
+	dnsOverloads, forwardOverloads, routingOverloads uint64
+	upstreamAdaptive                                 bool
+	upstreamHedgeDelay                               time.Duration
+	hedgedRequests, hedgeWins                        atomic.Uint64
+	db                                               *sql.DB
+	policyMgr                                        *policyManager
+	policyFile                                       string
+	policyFileConfig                                 policyConfig
+	policyDBMu                                       sync.Mutex
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -355,8 +366,9 @@ type App struct {
 	conntrackBatches uint64
 	startedAt        time.Time
 
-	routeMgr *RouteManager
-	ipsetMgr *IPSetManager
+	routeMgr    *RouteManager
+	ipsetMgr    *IPSetManager
+	routeEvents *routeEvents
 
 	routeErrMu    sync.Mutex
 	routeErrorLog []routeErrorDiagnostic
@@ -589,9 +601,16 @@ func main() {
 	routeWorkers := flag.Int("route-workers", 16, "maximum simultaneous route operations")
 	routeQueue := flag.Int("route-queue-size", 4096, "asynchronous route queue capacity")
 	upstreamTimeout := flag.Duration("upstream-timeout", 0, "total upstream failover budget (0 disables)")
+	dnsMaxInflight := flag.Int64("dns-max-inflight", 4096, "maximum active DNS handlers (0 unlimited)")
+	forwardLimit := flag.Int("dns-max-forward-inflight", 512, "maximum unique client DNS cache misses in flight (0 unlimited)")
+	routingLimit := flag.Int("dns-max-routing-inflight", 512, "maximum DNS handlers waiting for routing (0 unlimited)")
+	adaptive := flag.Bool("upstream-adaptive", false, "prefer low RTT upstreams within equal priority groups")
+	hedgeDelay := flag.Duration("upstream-hedge-delay", 0, "optional delay before racing another equal-priority upstream (0 disabled)")
+	hedgeLimit := flag.Int("upstream-hedge-max", 128, "global maximum concurrent upstream races")
+	routeResync := flag.Duration("route-resync-interval", 60*time.Second, "full kernel route snapshot interval with Netlink notifications (0 uses legacy 5s polling)")
 	pprofAddr := flag.String("pprof", "", "optional loopback profiling listener, e.g. 127.0.0.1:6060")
 	flag.Parse()
-	if *cacheLimit <= 0 || *cymruLimit <= 0 || *cymruWorkers <= 0 || *routeWorkers <= 0 || *routeQueue <= 0 || *cymruTimeout <= 0 || *upstreamTimeout < 0 {
+	if *cacheLimit <= 0 || *cymruLimit <= 0 || *cymruWorkers <= 0 || *routeWorkers <= 0 || *routeQueue <= 0 || *cymruTimeout <= 0 || *upstreamTimeout < 0 || *routeResync < 0 || *dnsMaxInflight < 0 || *forwardLimit < 0 || *routingLimit < 0 || *hedgeDelay < 0 || *hedgeLimit <= 0 {
 		log.Fatal("performance limits must be positive")
 	}
 
@@ -614,6 +633,9 @@ func main() {
 	defer stop()
 	appCtx, cancel := context.WithCancel(ctx)
 	app := &App{
+		dnsMaxInflight: *dnsMaxInflight,
+		forwardGate:    newAdmissionGate(*forwardLimit), routingGate: newAdmissionGate(*routingLimit), hedgeSlots: makeSlots(*hedgeLimit),
+		upstreamAdaptive: *adaptive, upstreamHedgeDelay: *hedgeDelay,
 		db:                 db,
 		ctx:                appCtx,
 		cancel:             cancel,
@@ -629,6 +651,9 @@ func main() {
 		pendingListeners:   make(map[string]*pendingListener),
 		adminAddr:          *httpAddr,
 		startedAt:          time.Now(),
+	}
+	if *routeResync > 0 {
+		app.routeEvents = newRouteEvents(*routeResync)
 	}
 	app.setConfig(cfg)
 	defer func() {
@@ -667,6 +692,7 @@ func main() {
 	manager.reconcile()
 
 	app.ipsetMgr = NewIPSetManager()
+	app.ipsetMgr.batch = linuxIPSetBatch
 	app.syncUpstreamCircuits(cfg)
 	app.routeMgr, err = newRouteManager(app, *routeWorkers, *routeQueue)
 	if err != nil {
@@ -677,6 +703,7 @@ func main() {
 		log.Printf("initial route backend reload failed: %v", err)
 	}
 	initialRouteCancel()
+	app.startRouteEvents()
 	app.startIPSetRetry()
 	if app.policyMgr != nil {
 		app.policyMgr.syncBGP = func() error {
@@ -1705,6 +1732,8 @@ func loadConfigFromQueryer(ctx context.Context, db sqlQueryer, dnsSnapshots []DN
 	cfg.ListenAddrs = uniqueStrings(cfg.ListenAddrs)
 	cfg.Upstreams = uniqueStrings(cfg.Upstreams)
 	cfg.compileForwardPolicies()
+	cfg.compiledRouteTables = cfg.routeTables()
+	cfg.compiledIPSetBases = cfg.ipsetBases()
 	summary := summarizeConfig(cfg)
 	cfg.compiledSummary = &summary
 	return cfg, nil
@@ -2871,6 +2900,9 @@ func (a *App) Close(ctx context.Context) error {
 		}
 	}
 
+	if a.routeEvents != nil {
+		a.routeEvents.wg.Wait()
+	}
 	if a.routeMgr != nil {
 		if err := a.routeMgr.Close(); err != nil {
 			errs = append(errs, err)
@@ -3519,12 +3551,16 @@ func (a *App) listSimple(query string) ([]string, error) {
 }
 func (a *App) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 	start := time.Now()
-	a.dnsInflight.Add(1)
+	inflight := a.dnsInflight.Add(1)
 	defer func() { a.dnsInflight.Add(-1); a.dnsDuration.since(start) }()
 	generation := a.routingGeneration()
 	atomic.AddUint64(&a.totalQueries, 1)
 	if req == nil || len(req.Question) != 1 {
 		respondFORMERR(w, req)
+		return
+	}
+	if a.dnsMaxInflight > 0 && inflight > a.dnsMaxInflight {
+		a.rejectDNSOverload(w, req, &a.dnsOverloads)
 		return
 	}
 	q := req.Question[0]
@@ -3566,7 +3602,7 @@ func (a *App) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 			if e, ok := a.responseCache().get(key, time.Now()); ok {
 				return cachedDNSResponse(e, req.Id, time.Now()), nil
 			}
-			r, e := a.forwardDNSWithPolicy(req, policy)
+			r, e := a.forwardClientDNS(req, policy)
 			if e == nil {
 				a.cacheResponse(key, r, generation, time.Now())
 			}
@@ -3583,7 +3619,7 @@ func (a *App) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 			}
 		}
 	} else {
-		resp, err = a.forwardDNSWithPolicy(req, policy)
+		resp, err = a.forwardClientDNS(req, policy)
 	}
 	if err != nil || resp == nil {
 		if err == nil {
@@ -3610,6 +3646,16 @@ func (a *App) replyWithRouting(w dns.ResponseWriter, req, resp *dns.Msg, name st
 		a.writeDNSResponse(w, req, resp)
 		return true
 	}
+	// No positive address means no route or ipset work.
+	if !hasRouteAnswer(qtype, resp.Answer) {
+		a.writeDNSResponse(w, req, resp)
+		return true
+	}
+	if !a.routingGate.acquire() {
+		a.rejectDNSOverload(w, req, &a.routingOverloads)
+		return false
+	}
+	defer a.routingGate.release()
 	fail := func(err error) bool {
 		atomic.AddUint64(&a.servfailCount, 1)
 		log.Printf("ROUTING_BEFORE_REPLY_ERROR name=%s error=%v", name, err)
@@ -4124,7 +4170,7 @@ func (a *App) beginUpstreamAttempt(rawAddr, configuredProto, resolvedProto strin
 	}
 }
 
-func (a *App) completeUpstreamTransportSuccess(attempt upstreamCircuitAttempt, usefulAnswer bool) {
+func (a *App) completeUpstreamTransportSuccess(attempt upstreamCircuitAttempt, usefulAnswer bool, latency ...time.Duration) {
 	now := time.Now()
 	var recovered bool
 	var rawAddr, proto string
@@ -4137,6 +4183,13 @@ func (a *App) completeUpstreamTransportSuccess(attempt upstreamCircuitAttempt, u
 	}
 	if usefulAnswer {
 		c.Successes++
+		if len(latency) > 0 && latency[0] > 0 {
+			if c.RTT == 0 {
+				c.RTT = latency[0]
+			} else {
+				c.RTT += (latency[0] - c.RTT) / 8
+			}
+		}
 	} else {
 		c.DNSFailures++
 	}
@@ -4162,8 +4215,8 @@ func (a *App) completeUpstreamTransportSuccess(attempt upstreamCircuitAttempt, u
 	}
 }
 
-func (a *App) completeUpstreamSuccess(attempt upstreamCircuitAttempt) {
-	a.completeUpstreamTransportSuccess(attempt, true)
+func (a *App) completeUpstreamSuccess(attempt upstreamCircuitAttempt, latency ...time.Duration) {
+	a.completeUpstreamTransportSuccess(attempt, true, latency...)
 }
 
 func (a *App) completeUpstreamDNSFailure(attempt upstreamCircuitAttempt) {
@@ -4236,6 +4289,7 @@ func (a *App) upstreamCircuitSnapshots() []upstreamCircuitSnapshot {
 	out := make([]upstreamCircuitSnapshot, 0, len(a.upstreamCircuits))
 	for _, c := range a.upstreamCircuits {
 		out = append(out, upstreamCircuitSnapshot{
+			RTT:                 c.RTT,
 			RawAddr:             c.RawAddr,
 			ConfiguredProto:     c.ConfiguredProto,
 			Proto:               c.Proto,
@@ -4360,65 +4414,49 @@ func (a *App) forwardDNSWithPolicyContext(ctx context.Context, req *dns.Msg, pol
 	var attemptErrors []string
 	var lastRetryableResponse *dns.Msg
 	attempted := 0
-	for _, target := range orderedUpstreamTargets(policy.Upstreams) {
+	targets := a.orderUpstreamTargets(policy.Upstreams)
+	for i := 0; i < len(targets); {
 		if ctx.Err() != nil {
 			attemptErrors = append(attemptErrors, ctx.Err().Error())
 			break
 		}
-		configuredProto := canonicalUpstreamProto(target.Proto)
-		proto, endpoint, err := resolveUpstream(target.Addr, configuredProto)
-		if err != nil {
-			attemptErrors = append(attemptErrors, fmt.Sprintf("%s: %v", target.Addr, err))
-			continue
-		}
-
-		attempt, allowed, remaining := a.beginUpstreamAttempt(target.Addr, configuredProto, proto)
-		if !allowed {
-			if remaining > 0 {
-				attemptErrors = append(attemptErrors, fmt.Sprintf("%s[%s]: circuit open for %s", endpoint, proto, remaining.Truncate(time.Millisecond)))
-			} else {
-				attemptErrors = append(attemptErrors, fmt.Sprintf("%s[%s]: half-open probe already in flight", endpoint, proto))
+		// Race only standard queries and only within the same explicit priority.
+		// If the global race budget is full, fall back to normal sequential retry.
+		if a.upstreamHedgeDelay > 0 && a.hedgeSlots != nil && i+1 < len(targets) && targets[i].Priority == targets[i+1].Priority && shareableDNSRequest(req) && acquireSlot(a.hedgeSlots) {
+			outcomes, consumed := a.raceUpstreams(ctx, req, targets[i], targets[i+1])
+			i += consumed
+			for _, r := range outcomes {
+				if r.attempted {
+					attempted++
+				}
+				if r.useful {
+					a.recordForwardPolicy(policy.Key, "success")
+					return r.resp, nil
+				}
+				if r.resp != nil {
+					lastRetryableResponse = r.resp
+				}
+				if r.err != "" {
+					attemptErrors = append(attemptErrors, r.err)
+				}
 			}
 			continue
 		}
-		attempted++
-
-		var resp *dns.Msg
-		exchangeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		if proto == "https" {
-			query := req
-			if shareableDNSRequest(req) {
-				query = req.Copy()
-				query.Id = 0
-			}
-			resp, err = a.exchangeDoH(exchangeCtx, query, endpoint)
-			if err == nil && shareableDNSRequest(req) {
-				err = validUpstreamAnswer(query, resp)
-			}
-		} else {
-			resp, err = a.exchangeClassic(exchangeCtx, req, proto, endpoint)
+		r := a.tryUpstream(ctx, req, targets[i])
+		i++
+		if r.attempted {
+			attempted++
 		}
-		cancel()
-		if err != nil {
-			if ctx.Err() != nil {
-				a.abandonUpstreamAttempt(attempt)
-				attemptErrors = append(attemptErrors, ctx.Err().Error())
-				break
-			}
-			a.completeUpstreamFailure(attempt, err)
-			attemptErrors = append(attemptErrors, fmt.Sprintf("%s[%s]: %v", endpoint, proto, err))
-			continue
+		if r.useful {
+			a.recordForwardPolicy(policy.Key, "success")
+			return r.resp, nil
 		}
-		resp.Id = req.Id
-		if resp.Rcode == dns.RcodeServerFailure || resp.Rcode == dns.RcodeRefused {
-			a.completeUpstreamDNSFailure(attempt)
-			lastRetryableResponse = resp
-			attemptErrors = append(attemptErrors, fmt.Sprintf("%s[%s]: DNS %s", endpoint, proto, dns.RcodeToString[resp.Rcode]))
-			continue
+		if r.resp != nil {
+			lastRetryableResponse = r.resp
 		}
-		a.completeUpstreamSuccess(attempt)
-		a.recordForwardPolicy(policy.Key, "success")
-		return resp, nil
+		if r.err != "" {
+			attemptErrors = append(attemptErrors, r.err)
+		}
 	}
 
 	if lastRetryableResponse != nil {
@@ -5140,6 +5178,26 @@ func (a *App) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	a.cymruDuration.write(w, "dns_route_cymru_lookup_duration_seconds", "actual Cymru resolver calls")
 	a.kernelPollDuration.write(w, "dns_route_kernel_reconcile_duration_seconds", "periodic kernel routing state refresh")
 	a.ipsetPollDuration.write(w, "dns_route_ipset_reconcile_duration_seconds", "periodic IPSet state refresh")
+	if r := a.routeEvents; r != nil {
+		h := int64(0)
+		if r.isHealthy() {
+			h = 1
+		}
+		gauge("dns_route_route_watch_healthy", h, "Netlink route event subscription health")
+		counter("dns_route_route_watch_events_total", r.received.Load(), "Relevant Netlink route notifications")
+		counter("dns_route_route_watch_refreshes_total", r.refreshes.Load(), "Event-driven or periodic route snapshot refreshes")
+		counter("dns_route_route_watch_failures_total", r.failures.Load(), "Netlink subscription failures")
+		counter("dns_route_route_prechecks_skipped_total", r.skippedPrechecks.Load(), "Live route prechecks avoided using observed snapshots")
+	}
+	if m := a.ipsetMgr; m != nil {
+		counter("dns_route_ipset_batches_total", atomic.LoadUint64(&m.batchSuccesses), "Successful batched hash:net operations")
+		counter("dns_route_ipset_batch_fallbacks_total", atomic.LoadUint64(&m.batchFailures), "Batch failures replayed as idempotent single operations")
+	}
+	counter("dns_route_dns_overload_total", atomic.LoadUint64(&a.dnsOverloads), "DNS handlers rejected by the global concurrency limit")
+	counter("dns_route_forward_overload_total", atomic.LoadUint64(&a.forwardOverloads), "Unique client forwards rejected by the concurrency limit")
+	counter("dns_route_routing_overload_total", atomic.LoadUint64(&a.routingOverloads), "Special-domain handlers rejected by the routing concurrency limit")
+	counter("dns_route_upstream_hedged_total", a.hedgedRequests.Load(), "Additional equal-priority upstream requests started")
+	counter("dns_route_upstream_hedge_wins_total", a.hedgeWins.Load(), "Successful responses won by the additional upstream")
 	gauge("dns_route_dns_inflight_requests", a.dnsInflight.Load(), "DNS requests currently being handled")
 	gauge("dns_route_route_queue_length", len(a.routeMgr.queue), "queued asynchronous route work")
 	counter("dns_route_cache_evictions_total", atomic.LoadUint64(&a.cacheEvictions), "cache entries evicted by capacity")
@@ -5194,6 +5252,8 @@ func (a *App) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	gauge("dns_route_upstream_circuit_base_backoff_seconds", int64(upstreamCircuitBaseBackoff.Seconds()), "initial upstream circuit cooldown in seconds")
 	gauge("dns_route_upstream_circuit_max_backoff_seconds", int64(upstreamCircuitMaxBackoff.Seconds()), "maximum upstream circuit cooldown in seconds")
 
+	fmt.Fprintln(w, "# HELP dns_route_upstream_rtt_seconds EWMA of successful upstream DNS exchange latency")
+	fmt.Fprintln(w, "# TYPE dns_route_upstream_rtt_seconds gauge")
 	fmt.Fprintln(w, "# HELP dns_route_upstream_circuit_state Current upstream circuit state as a one-hot gauge")
 	fmt.Fprintln(w, "# TYPE dns_route_upstream_circuit_state gauge")
 	fmt.Fprintln(w, "# HELP dns_route_upstream_circuit_consecutive_failures Consecutive failures in the current circuit generation")
@@ -5243,6 +5303,7 @@ func (a *App) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 		if !upstream.LastFailure.IsZero() {
 			lastFailure = upstream.LastFailure.Unix()
 		}
+		fmt.Fprintf(w, "dns_route_upstream_rtt_seconds{%s} %g\n", labels, upstream.RTT.Seconds())
 		fmt.Fprintf(w, "dns_route_upstream_circuit_consecutive_failures{%s} %d\n", labels, upstream.ConsecutiveFailures)
 		fmt.Fprintf(w, "dns_route_upstream_circuit_open_until_seconds{%s} %d\n", labels, openUntil)
 		fmt.Fprintf(w, "dns_route_upstream_circuit_open_remaining_seconds{%s} %.3f\n", labels, remaining)

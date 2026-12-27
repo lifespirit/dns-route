@@ -19,21 +19,24 @@ import (
 // desired contains the original host/network intents; actual contains the
 // exact members currently installed, which can be fragments of those intents.
 type IPSetManager struct {
-	mu             sync.Mutex
-	ready          map[string]bool
-	timeout        map[string]bool
-	enabled        map[string]bool
-	desired        map[string]map[netip.Prefix]struct{}
-	actual         map[string]map[netip.Prefix]bool // permanent?
-	routePrefixes  map[netip.Prefix]struct{}
-	routeList      []netip.Prefix
-	routeListDirty bool
-	dirty          map[string]bool
-	deleted        []netip.Prefix
-	create         func(string, string, netlink.IpsetCreateOptions) error
-	list           func(string) (*netlink.IPSetResult, error)
-	add            func(string, *netlink.IPSetEntry) error
-	del            func(string, *netlink.IPSetEntry) error
+	mu                            sync.Mutex
+	ready                         map[string]bool
+	timeout                       map[string]bool
+	enabled                       map[string]bool
+	desired                       map[string]map[netip.Prefix]struct{}
+	actual                        map[string]map[netip.Prefix]bool // permanent?
+	routePrefixes                 map[netip.Prefix]struct{}
+	routeList                     []netip.Prefix
+	routeListDirty                bool
+	dirty                         map[string]bool
+	pieces                        map[string]*ipsetPieces
+	batch                         func(string, []*netlink.IPSetEntry, bool) error
+	batchSuccesses, batchFailures uint64
+	deleted                       []netip.Prefix
+	create                        func(string, string, netlink.IpsetCreateOptions) error
+	list                          func(string) (*netlink.IPSetResult, error)
+	add                           func(string, *netlink.IPSetEntry) error
+	del                           func(string, *netlink.IPSetEntry) error
 }
 
 func NewIPSetManager() *IPSetManager {
@@ -44,6 +47,7 @@ func NewIPSetManager() *IPSetManager {
 		actual:        make(map[string]map[netip.Prefix]bool),
 		routePrefixes: make(map[netip.Prefix]struct{}),
 		dirty:         make(map[string]bool),
+		pieces:        make(map[string]*ipsetPieces),
 		create:        netlink.IpsetCreate, list: netlink.IpsetList,
 		add: netlink.IpsetAdd, del: netlink.IpsetDel,
 	}
@@ -200,12 +204,14 @@ func (m *IPSetManager) ensureLocked(name string, family uint8, refresh bool) err
 			next[p] = !timed || (entry.Timeout != nil && *entry.Timeout == 0)
 		}
 	}
+	var lost []netip.Prefix
 	for p := range previous {
 		if _, ok := next[p]; !ok {
-			m.deleted = append(m.deleted, p)
-			subtractFromDesired(desired, p)
+			lost = append(lost, p)
 		}
 	}
+	m.deleted = append(m.deleted, lost...)
+	subtractCoverageFromDesired(desired, lost)
 	for p := range next {
 		if _, known := previous[p]; !known {
 			desired[p] = struct{}{}
@@ -253,59 +259,22 @@ func (m *IPSetManager) allowedPiecesLocked(p netip.Prefix) []netip.Prefix {
 	if p.Bits() == p.Addr().BitLen() {
 		return []netip.Prefix{p}
 	}
-	pieces := []netip.Prefix{p}
 	if m.routeListDirty {
 		m.routeList = m.routeList[:0]
 		for cut := range m.routePrefixes {
 			m.routeList = append(m.routeList, cut)
 		}
-		sort.Slice(m.routeList, func(i, j int) bool { return m.routeList[i].Addr().Compare(m.routeList[j].Addr()) < 0 })
+		sort.Slice(m.routeList, func(i, j int) bool { return prefixSortLess(m.routeList[i], m.routeList[j]) })
 		m.routeListDirty = false
 	}
-	start := sort.Search(len(m.routeList), func(i int) bool { return m.routeList[i].Addr().Compare(p.Addr()) >= 0 })
-	for _, cut := range m.routeList[start:] {
-		if !p.Contains(cut.Addr()) {
-			break
-		}
-		if !prefixCovers(p, cut) {
-			continue
-		}
-		var next []netip.Prefix
-		for _, piece := range pieces {
-			next = append(next, subtractPrefix(piece, cut)...)
-		}
-		pieces = next
-	}
-	return pieces
+	return subtractSortedPrefixes(p, prefixDescendants(m.routeList, p), nil)
 }
 
 func (m *IPSetManager) reconcileMembersLocked(name string) error {
 	if !m.ready[name] || !m.dirty[name] {
 		return nil
 	}
-	want := make(map[netip.Prefix]struct{})
-	for p := range m.desiredLocked(name) {
-		for _, piece := range m.allowedPiecesLocked(p) {
-			want[piece] = struct{}{}
-		}
-	}
-	actual := m.actualLocked(name)
-	var errs []error
-	for p := range actual {
-		if _, ok := want[p]; !ok {
-			errs = append(errs, m.delLocked(name, p))
-		}
-	}
-	if m.enabled[name] {
-		for p := range want {
-			if permanent, ok := actual[p]; !ok || !permanent {
-				errs = append(errs, m.addLocked(name, p))
-			}
-		}
-	}
-	err := errors.Join(errs...)
-	m.dirty[name] = err != nil
-	return err
+	return m.reconcileFullLocked(name)
 }
 
 func (m *IPSetManager) syncRoutes(snapshot func() []netip.Prefix) error {
@@ -362,55 +331,71 @@ func (m *IPSetManager) addRoutePrefixes(prefixes []netip.Prefix) error {
 func (m *IPSetManager) applyRouteChangesLocked(changed []netip.Prefix) error {
 	var errs []error
 	for name := range m.enabled {
-		desired := m.desired[name]
-		affected := false
+		affected := affectedIPSetIntents(m.desired[name], changed)
+		if len(affected) == 0 {
+			continue
+		}
 		family := uint8(unix.AF_INET)
-		for _, cut := range changed {
-			// A newly installed host route usually does not intersect the
-			// IPSet. Check possible containing prefixes with direct lookups.
-			for bits := cut.Bits(); bits > 0; bits-- {
-				if _, ok := desired[netip.PrefixFrom(cut.Addr(), bits).Masked()]; ok {
-					affected = true
-					break
-				}
+		for p := range affected {
+			if p.Addr().Is6() {
+				family = unix.AF_INET6
 			}
-			if !affected && cut.Bits() < cut.Addr().BitLen() {
-				for p := range desired {
-					if prefixCovers(cut, p) {
-						affected = true
-						break
-					}
-				}
-			}
-			if affected {
-				if cut.Addr().Is6() {
-					family = unix.AF_INET6
-				}
-				break
-			}
+			break
 		}
-		if affected {
+		// Detect external removals before making changes. If membership changed
+		// outside our process, rebuild the reference index from authoritative data.
+		if err := m.ensureLocked(name, family, true); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		p := m.pieces[name]
+		if m.dirty[name] || p == nil {
 			m.dirty[name] = true
-			// Detect manual deletions before splitting/reinstating members.
-			if err := m.ensureLocked(name, family, true); err != nil {
-				errs = append(errs, err)
-				continue
-			}
 			errs = append(errs, m.reconcileMembersLocked(name))
+			continue
 		}
+		touched := make(prefixIndex)
+		for intent := range affected {
+			p.replace(intent, m.allowedPiecesLocked(intent), touched)
+		}
+		errs = append(errs, m.reconcileTouchedLocked(name, touched))
 	}
 	return errors.Join(errs...)
 }
 
 // Forget manually removed coverage before route precedence is recomputed.
 // Do not restore suppressed IPSet intents just because an admin deleted a route.
-func (m *IPSetManager) forgetCoverage(p netip.Prefix) {
+func (m *IPSetManager) forgetCoverage(p netip.Prefix) { m.forgetCoverages([]netip.Prefix{p}) }
+func (m *IPSetManager) forgetCoverages(prefixes []netip.Prefix) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for name, desired := range m.desired {
-		subtractFromDesired(desired, p)
-		m.dirty[name] = true
+		if subtractCoverageFromDesired(desired, prefixes) {
+			m.dirty[name] = true
+		}
 	}
+}
+func subtractCoverageFromDesired(desired map[netip.Prefix]struct{}, cuts []netip.Prefix) bool {
+	if len(cuts) == 0 {
+		return false
+	}
+	affected := affectedIPSetIntents(desired, cuts)
+	if len(affected) == 0 {
+		return false
+	}
+	index := newOverlapIndex(cuts)
+	for p := range affected {
+		delete(desired, p)
+	}
+	for p := range affected {
+		if index.exact.covers(p) {
+			continue
+		}
+		for _, piece := range subtractSortedPrefixes(p, prefixDescendants(index.ordered, p), nil) {
+			desired[piece] = struct{}{}
+		}
+	}
+	return true
 }
 
 func (m *IPSetManager) takeDeleted() []netip.Prefix {
@@ -512,7 +497,8 @@ func (m *IPSetManager) AddAddress(base string, addr netip.Addr, p netip.Prefix) 
 		return p, nil
 	}
 	desired[p] = struct{}{}
-	for _, piece := range m.allowedPiecesLocked(p) {
+	pieces := m.allowedPiecesLocked(p)
+	for _, piece := range pieces {
 		if permanent, ok := m.actualLocked(name)[piece]; ok && permanent {
 			continue
 		}
@@ -530,18 +516,28 @@ func (m *IPSetManager) AddAddress(base string, addr netip.Addr, p netip.Prefix) 
 			}
 		}
 	}
+	if !m.dirty[name] && m.pieces[name] != nil {
+		m.pieces[name].add(p, pieces)
+	}
 	return p, nil
 }
 
 func (m *IPSetManager) RemovePrefix(base string, p netip.Prefix) error {
-	name := ipsetName(base, p.Addr().Is6())
+	return m.RemovePrefixes(base, []netip.Prefix{p})
+}
+func (m *IPSetManager) RemovePrefixes(base string, prefixes []netip.Prefix) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.desiredLocked(name), p.Masked())
-	m.dirty[name] = true
-	// Even a target removed from configuration must have its obsolete
-	// member deleted, but must not receive new entries.
-	return m.reconcileMembersLocked(name)
+	affected := map[string][]netip.Prefix{}
+	for _, p := range prefixes {
+		name := ipsetName(base, p.Addr().Is6())
+		affected[name] = append(affected[name], p)
+	}
+	var errs []error
+	for name, list := range affected {
+		errs = append(errs, m.removeIPSetIntentsLocked(name, list))
+	}
+	return errors.Join(errs...)
 }
 
 func (a *App) startIPSetRetry() {
@@ -554,7 +550,7 @@ func (a *App) startIPSetRetry() {
 			case <-a.context().Done():
 				return
 			case <-ticker.C:
-				a.pollRoutingState()
+				a.pollRoutingStateWithKernel(a.routeEvents == nil || !a.routeEvents.isHealthy())
 			}
 		}
 	}()
@@ -612,12 +608,11 @@ func (a *App) applyIPSetAnswerGeneration(name string, qtype uint16, answers []dn
 	if generation != a.routingGeneration() || a.getConfig() != cfg {
 		return context.Canceled
 	}
+	if err := a.ipsetMgr.AddAddresses(p.ipset(cfg), addresses, prefixes); err != nil {
+		return err
+	}
 	for i, addr := range addresses {
-		actual, err := a.ipsetMgr.AddAddress(p.ipset(cfg), addr, prefixes[i])
-		if err != nil {
-			return err
-		}
-		a.rememberDomainBinding(name, addr, domainBinding{kind: domainIPSet, set: p.ipset(cfg), prefix: actual})
+		a.rememberDomainBinding(name, addr, domainBinding{kind: domainIPSet, set: p.ipset(cfg), prefix: prefixes[i].Masked()})
 	}
 	return nil
 }
