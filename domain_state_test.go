@@ -30,7 +30,7 @@ func netSetPrefixes(t *testing.T, sets map[string]*netlink.IPSetResult, name str
 		t.Fatalf("missing set %s", name)
 	}
 	for _, entry := range set.Entries {
-		p, ok := memberPrefix(entry, set.TypeName)
+		p, ok := memberPrefix(entry)
 		if !ok {
 			t.Fatalf("invalid entry %+v", entry)
 		}
@@ -88,7 +88,7 @@ func TestIPSetManualRemovalClearsCachesAndDoesNotRestore(t *testing.T) {
 	app := &App{cfg: cfg, ipsetMgr: m}
 	rm := &RouteManager{app: app, ipCache: map[string]routeCacheEntry{"x": {}}, cidrCache: map[string]routeCacheEntry{"x": {}}}
 	app.routeMgr = rm
-	app.cache = map[string]cacheEntry{"x": {}}
+	app.responseCache().put("x", cacheEntry{})
 	addr := netip.MustParseAddr("192.0.2.1")
 	p := netip.PrefixFrom(addr, 32)
 	if _, err := m.AddAddress("zapret", addr, p); err != nil {
@@ -97,7 +97,7 @@ func TestIPSetManualRemovalClearsCachesAndDoesNotRestore(t *testing.T) {
 	app.rememberDomainBinding("example.test", addr, domainBinding{kind: domainIPSet, set: "zapret", prefix: p})
 	sets["zapret"].Entries = nil // administrator deletes the kernel entry
 	app.pollRoutingState()
-	if len(app.cache) != 0 || len(rm.ipCache) != 0 || len(rm.cidrCache) != 0 || len(app.routeBindings()) != 0 || app.routingGeneration() == 0 {
+	if app.responseCache().len() != 0 || len(rm.ipCache) != 0 || len(rm.cidrCache) != 0 || len(app.routeBindings()) != 0 || app.routingGeneration() == 0 {
 		t.Fatal("manual deletion failed to invalidate all caches")
 	}
 	if len(sets["zapret"].Entries) != 0 {

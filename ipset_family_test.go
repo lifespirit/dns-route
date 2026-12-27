@@ -105,7 +105,7 @@ func TestDisabledIPSetFamilyStillReturnsDNSAnswer(t *testing.T) {
 					&dns.AAAA{Hdr: dns.RR_Header{Name: domain + ".", Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 60}, AAAA: ip},
 				}
 				now := time.Now()
-				app.cache = map[string]cacheEntry{key: {msg: reply, storedAt: now, expiration: now.Add(time.Minute)}}
+				app.responseCache().put(key, cacheEntry{msg: reply, storedAt: now, expiration: now.Add(time.Minute)})
 			}
 			writer := &captureDNSResponseWriter{}
 			app.handleDNS(writer, req)

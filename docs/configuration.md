@@ -312,10 +312,10 @@ Each pattern has exactly one routing type (`route` or `ipset`) and an optional t
 
 - `route`: use the default or the explicit Linux table number (0 means main/254), with the existing globally configured gateways and interface. In kernel+bgp mode the default-table DNS snapshot and DNS-owned routes (protocol 197) from additional tables are mirrored to BGP. Policy routes (protocol 196) are excluded and their announcements remain controlled by announce_bgp; in BGP-only mode the local table is not applicable.
 - `ipset`: use the default or explicit IPSet base name. IPv4 uses the base unchanged, IPv6 uses the base plus `6`. Base names are limited to 30 characters. An empty default is allowed if every IPSet rule has an explicit target.
-- Configured hash:ip sets with timeouts are created on startup/config reload and retried every five seconds when unavailable. Existing compatible sets are preserved. Addresses are inserted before DNS answers via Netlink with the DNS remaining TTL.
+- The configured IPv4 and IPv6 `hash:net` sets are created on startup/config reload and retried every five seconds when unavailable. Entries are installed through Netlink before replying to DNS.
 - Both domain routing types respect `route_ipv4` and `route_ipv6`. Disabling a family stops new IPSet insertions and restoration for that family without suppressing DNS answers. Both set names remain available for firewall rules. Entries are permanent, like kernel routes, until manually removed or suppressed by route priority; DNS TTL only controls DNS caching.
 - New sets are created as `hash:net` without a timeout. Individual addresses are /32 (IPv4) or /128 (IPv6). **IPSet prefix lookup** (`ipset_lookup_cidr`) enables independent Team Cymru aggregation, with host-prefix fallback.
-- Existing `hash:ip` sets remain usable in host-address mode, even when aggregation is enabled. Existing timed sets are reused and entries in enabled families are made permanent with `timeout 0`. To enable aggregates in an existing set, change it to `hash:net` in `/etc/ipset.conf` and reboot; dns-route never destroys or flushes a set. Use dedicated sets because the daemon adopts their existing members.
+- **Only `hash:net` is supported.** An existing `hash:ip` set is rejected rather than modified or silently used in host mode. Before upgrading, convert both configured sets to `hash:net` in `/etc/ipset.conf` and reboot or recreate them during maintenance; preserve family, name and members. The daemon never destroys or flushes a set. Existing timed `hash:net` sets are accepted and their managed entries are made permanent with `timeout 0`. Use dedicated sets because existing members are adopted. Toggling Cymru never changes set names or types.
 - DNS-owned kernel routes (protocol 197) take precedence over IPSet coverage. Partial overlaps are split into CIDR fragments so only the covered part is excluded. Default routes, unrelated static/policy routes and BGP-only announcements do not suppress addresses. The precedence is global across configured IPSet names; ensure the relevant routing policy selects the intended table for the clients concerned.
 - When a special-domain changes type/target, addresses observed through DNS are migrated to the destination first; the old target is removed only if no other known domain needs it. Domain attribution is process-local; preexisting entries without known attribution are not deleted blindly. If destination installation fails, the old entry is retained and the error logged.
 - Manual deletion of an actual kernel route or IPSet member is detected by the 5-second state check or **Reload routing**. Stale DNS, address/prefix caches and queued operations are invalidated, and a manually deleted route does not restore suppressed IPSet coverage. A fresh DNS answer may discover it again. Delete the actual aggregate CIDR rather than an absent host prefix.
@@ -334,3 +334,18 @@ other.example
 ```
 
 DNS routes use exclusive RouteAdd, preventing replacement of static policy or foreign routes. Exact collisions in additional tables fail without changing the existing route.
+
+## DNS performance
+
+| Flag | Default | Purpose |
+|---|---:|---|
+| `-dns-cache-max-entries` | `65536` | Maximum cached DNS responses |
+| `-cymru-cache-max-entries` | `65536` | Maximum exact-IP Cymru entries |
+| `-cymru-workers` | `32` | Concurrent Cymru lookups |
+| `-cymru-timeout` | `5s` | Shared lookup budget including queue wait |
+| `-route-workers` | `16` | Concurrent route operations |
+| `-route-queue-size` | `4096` | Asynchronous route queue capacity |
+| `-upstream-timeout` | `0` | Total failover budget (0 = no extra deadline) |
+| `-pprof` | `disabled` | Optional profiling; e.g. 127.0.0.1:6060 |
+
+Ordinary DNS requests do not wait for the routing reconciliation lock. Identical standard DNS requests and Cymru lookups are coalesced; client-specific EDNS and TSIG requests are not shared. TCP/DoT reuse connections; UDP retains a fresh random source port for each request. Negative responses are cached according to SOA TTL. Cymru successes expire after 30 minutes, temporary fallbacks after 30 seconds. External kernel/IPSet changes are still detected every five seconds. New `dns_route_*_duration_seconds` histograms expose latency, with additional cache, coalescing and connection-reuse counters.

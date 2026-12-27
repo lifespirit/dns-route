@@ -42,11 +42,11 @@ type BGPRouteBackend struct {
 	ipv4               bool
 	ipv6               bool
 
-	mu        sync.RWMutex
-	desired   map[netip.Prefix]RouteIntent // DNS/kernel snapshot only
+	mu            sync.RWMutex
+	desired       map[netip.Prefix]RouteIntent // DNS/kernel snapshot only
 	staticDesired map[netip.Prefix]RouteIntent
 	staticTracked map[netip.Prefix]struct{} // includes failed withdrawals for retry
-	announced map[netip.Prefix]struct{}
+	announced     map[netip.Prefix]struct{}
 }
 
 func NewBGPRouteBackend(speaker BGPSpeaker, requireEstablished, ipv4, ipv6 bool) (*BGPRouteBackend, error) {
@@ -62,8 +62,8 @@ func NewBGPRouteBackend(speaker BGPSpeaker, requireEstablished, ipv4, ipv6 bool)
 		ipv4:               ipv4,
 		ipv6:               ipv6,
 		desired:            make(map[netip.Prefix]RouteIntent),
-		staticDesired: make(map[netip.Prefix]RouteIntent),
-		staticTracked: make(map[netip.Prefix]struct{}),
+		staticDesired:      make(map[netip.Prefix]RouteIntent),
+		staticTracked:      make(map[netip.Prefix]struct{}),
 		announced:          make(map[netip.Prefix]struct{}),
 	}, nil
 }
@@ -95,12 +95,7 @@ func (b *BGPRouteBackend) CoversAddress(addr netip.Addr) bool {
 
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	for prefix := range b.announced {
-		if prefix.Addr().Is4() == addr.Is4() && prefix.Contains(addr) {
-			return true
-		}
-	}
-	return false
+	return prefixIndex(b.announced).covers(netip.PrefixFrom(addr, addr.BitLen()))
 }
 
 func (b *BGPRouteBackend) SnapshotSize() int {

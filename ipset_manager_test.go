@@ -91,12 +91,12 @@ func wantIPSetMember(t *testing.T, sets map[string]*netlink.IPSetResult, name, a
 	}
 }
 
-func TestIPSetPermanentDNSAnswersAndLegacyMigration(t *testing.T) {
+func TestIPSetPermanentDNSAnswersAndTimedHashNet(t *testing.T) {
 	m, sets := fakeIPSets(t)
 	legacyTimeout, remaining := uint32(900), uint32(120)
 	sets["zapret"] = &netlink.IPSetResult{
-		TypeName: "hash:ip", Family: unix.AF_INET, Timeout: &legacyTimeout,
-		Entries: []netlink.IPSetEntry{{IP: net.ParseIP("192.0.2.1"), Timeout: &remaining}},
+		TypeName: "hash:net", Family: unix.AF_INET, Timeout: &legacyTimeout,
+		Entries: []netlink.IPSetEntry{{IP: net.ParseIP("192.0.2.1"), CIDR: 32, Timeout: &remaining}},
 	}
 	cfg := &Config{
 		DefaultIPSet: "zapret", RouteIPv4: true, RouteIPv6: true,

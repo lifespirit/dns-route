@@ -163,6 +163,9 @@ type Config struct {
 	UpstreamProto                map[string]string
 	UpstreamPriority             map[string]int
 	ForwardZones                 []ForwardZone
+	forwardPolicies              map[string]forwardPolicy
+	defaultPolicy                forwardPolicy
+	compiledSummary              *configSummaryView
 	SpecialDomains               map[string]struct{}
 	SpecialDomainMatcher         *SpecialDomainMatcher
 	DomainPolicies               map[string]DomainPolicy
@@ -234,23 +237,6 @@ type routeCacheEntry struct {
 	UpdatedAt time.Time
 }
 
-// conntrackIPFilter matches every conntrack flow involving IP in either
-// direction. This also catches NATed flows where the remote address may be
-// present only in the reply tuple.
-type conntrackIPFilter struct {
-	ip net.IP
-}
-
-func (f conntrackIPFilter) MatchConntrackFlow(flow *netlink.ConntrackFlow) bool {
-	if flow == nil || f.ip == nil {
-		return false
-	}
-	return flow.Forward.SrcIP.Equal(f.ip) ||
-		flow.Forward.DstIP.Equal(f.ip) ||
-		flow.Reverse.SrcIP.Equal(f.ip) ||
-		flow.Reverse.DstIP.Equal(f.ip)
-}
-
 type routeErrorDiagnostic struct {
 	Time                    string   `json:"time"`
 	Backend                 string   `json:"backend"`
@@ -279,19 +265,20 @@ type routeErrorDiagnostic struct {
 }
 
 type routeWork struct {
-	ip string
+	ip         string
 	generation uint64
 }
 
 type RouteManager struct {
-	app            *App
-	ctx            context.Context
-	cancel         context.CancelFunc
-	prefixResolver PrefixResolver
-	backends       []RouteBackend
-	backendMu      sync.RWMutex
-	observedMu sync.Mutex
-	observedRoutes map[string]RouteIntent
+	app             *App
+	ctx             context.Context
+	cancel          context.CancelFunc
+	prefixResolver  PrefixResolver
+	backends        []RouteBackend
+	backendMu       sync.RWMutex
+	observedMu      sync.Mutex
+	prioritySyncMu  sync.Mutex
+	observedRoutes  map[observedRouteKey]RouteIntent
 	cacheGeneration uint64
 
 	ipMu    sync.RWMutex
@@ -300,43 +287,51 @@ type RouteManager struct {
 	cidrMu    sync.RWMutex
 	cidrCache map[string]routeCacheEntry
 
-	lookupGroup  singleflight.Group
 	applyGroup   singleflight.Group
 	processGroup singleflight.Group
 
 	resetMu         sync.Mutex
 	resetAfterApply map[string]bool
 
-	queue chan routeWork
-	wg    sync.WaitGroup
+	operationSlots chan struct{}
+	queue          chan routeWork
+	wg             sync.WaitGroup
 }
 
 type App struct {
-	db *sql.DB
-	policyMgr *policyManager
-	policyFile string
+	db               *sql.DB
+	policyMgr        *policyManager
+	policyFile       string
 	policyFileConfig policyConfig
-	policyDBMu sync.Mutex
+	policyDBMu       sync.Mutex
 
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	cfg      *Config
-	cfgMu    sync.RWMutex
-	reloadMu sync.Mutex
+	cfg          *Config
+	cfgPublished atomic.Pointer[Config]
+	reloadMu     sync.Mutex
 	// routeConfigMu publishes the active Config and RouteManager backend set as
-	// one runtime generation. Route workers hold a read lock for the complete
-	// lookup/apply operation so they never combine an old config with newly
-	// reconfigured backends (or the reverse).
-	routeConfigMu sync.RWMutex
-	domainMu sync.Mutex
-	domainBindings map[domainAddress]domainBinding
-	ipsetPrefixes map[netip.Addr]netip.Prefix
+	// one runtime generation. Route workers release this lock during Cymru
+	// lookup, then validate the generation before installing anything.
+	routeConfigMu            sync.RWMutex
+	domainMu                 sync.Mutex
+	domainBindings           map[domainAddress]domainBinding
+	cymru                    *cymruCache
+	cymruOnce                sync.Once
+	cymruLimit, cymruWorkers int
+	cymruTimeout             time.Duration
 
-	cache   map[string]cacheEntry
-	cacheMu sync.RWMutex
+	responseCachePtr               atomic.Pointer[responseCache]
+	dnsCacheLimit                  int
+	forwardGroup                   singleflight.Group
+	cacheEvictions, sharedForwards uint64
 
-	dohClient *http.Client
+	dohClient                                                                           *http.Client
+	upstreamPool                                                                        upstreamConnPool
+	upstreamTimeout                                                                     time.Duration
+	dnsInflight                                                                         atomic.Int64
+	dnsDuration, upstreamDuration, cymruDuration, ipsetPollDuration, kernelPollDuration durationHistogram
 
 	upstreamMu       sync.Mutex
 	upstreamCircuits map[string]*upstreamCircuit
@@ -353,9 +348,12 @@ type App struct {
 	srvMu               sync.Mutex
 	listenerReconcileMu sync.Mutex
 
-	adminAddr  string
-	httpServer *http.Server
-	startedAt  time.Time
+	adminAddr        string
+	httpServer       *http.Server
+	pprofServer      *http.Server
+	conntrackBatch   conntrackBatcher
+	conntrackBatches uint64
+	startedAt        time.Time
 
 	routeMgr *RouteManager
 	ipsetMgr *IPSetManager
@@ -584,7 +582,18 @@ func main() {
 	dbPath := flag.String("db", "/var/lib/dns-route/config.db", "path to sqlite config db")
 	httpAddr := flag.String("http", "127.0.0.1:8080", "admin http listen addr")
 	policyPath := flag.String("policy-config", "", "optional JSON static routes and policy rules file")
+	cacheLimit := flag.Int("dns-cache-max-entries", defaultDNSCacheEntries, "maximum DNS cache entries")
+	cymruLimit := flag.Int("cymru-cache-max-entries", 65536, "maximum Cymru cache entries")
+	cymruWorkers := flag.Int("cymru-workers", 32, "maximum simultaneous Cymru lookups")
+	cymruTimeout := flag.Duration("cymru-timeout", 5*time.Second, "maximum shared Cymru lookup duration including queue wait")
+	routeWorkers := flag.Int("route-workers", 16, "maximum simultaneous route operations")
+	routeQueue := flag.Int("route-queue-size", 4096, "asynchronous route queue capacity")
+	upstreamTimeout := flag.Duration("upstream-timeout", 0, "total upstream failover budget (0 disables)")
+	pprofAddr := flag.String("pprof", "", "optional loopback profiling listener, e.g. 127.0.0.1:6060")
 	flag.Parse()
+	if *cacheLimit <= 0 || *cymruLimit <= 0 || *cymruWorkers <= 0 || *routeWorkers <= 0 || *routeQueue <= 0 || *cymruTimeout <= 0 || *upstreamTimeout < 0 {
+		log.Fatal("performance limits must be positive")
+	}
 
 	db, err := sql.Open("sqlite", sqliteDSN(*dbPath))
 	if err != nil {
@@ -608,8 +617,11 @@ func main() {
 		db:                 db,
 		ctx:                appCtx,
 		cancel:             cancel,
-		cfg:                cfg,
-		cache:              make(map[string]cacheEntry),
+		dnsCacheLimit:      *cacheLimit,
+		cymruLimit:         *cymruLimit,
+		cymruWorkers:       *cymruWorkers,
+		cymruTimeout:       *cymruTimeout,
+		upstreamTimeout:    *upstreamTimeout,
 		dohClient:          newDoHClient(),
 		upstreamCircuits:   make(map[string]*upstreamCircuit),
 		forwardPolicyStats: make(map[string]*forwardPolicyCounter),
@@ -618,6 +630,7 @@ func main() {
 		adminAddr:          *httpAddr,
 		startedAt:          time.Now(),
 	}
+	app.setConfig(cfg)
 	defer func() {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer shutdownCancel()
@@ -635,9 +648,13 @@ func main() {
 		app.policyFileConfig = policy
 	} else {
 		entries, err := readPolicyEntries(appCtx, db)
-		if err != nil { log.Fatalf("load SQLite routing configuration: %v", err) }
+		if err != nil {
+			log.Fatalf("load SQLite routing configuration: %v", err)
+		}
 		policy, err = policyConfigFromEntries(entries)
-		if err != nil { log.Fatalf("validate SQLite routing configuration: %v", err) }
+		if err != nil {
+			log.Fatalf("validate SQLite routing configuration: %v", err)
+		}
 	}
 	manager := newPolicyManager(policy, linuxPolicyOps())
 	app.policyMgr = manager
@@ -651,7 +668,7 @@ func main() {
 
 	app.ipsetMgr = NewIPSetManager()
 	app.syncUpstreamCircuits(cfg)
-	app.routeMgr, err = NewRouteManager(app, 8)
+	app.routeMgr, err = newRouteManager(app, *routeWorkers, *routeQueue)
 	if err != nil {
 		log.Fatalf("create route manager: %v", err)
 	}
@@ -679,12 +696,18 @@ func main() {
 	if err := app.startHTTP(); err != nil {
 		log.Fatalf("start admin http: %v", err)
 	}
+	if err := app.startProfiling(*pprofAddr); err != nil {
+		log.Fatalf("pprof: %v", err)
+	}
 	app.reconcileListeners(cfg)
 	app.startListenerRetry()
 	<-appCtx.Done()
 }
 
 func NewRouteManager(app *App, workers int) (*RouteManager, error) {
+	return newRouteManager(app, workers, 4096)
+}
+func newRouteManager(app *App, workers, queueSize int) (*RouteManager, error) {
 	if app == nil {
 		return nil, fmt.Errorf("route manager app is nil")
 	}
@@ -710,7 +733,8 @@ func NewRouteManager(app *App, workers int) (*RouteManager, error) {
 		ipCache:         make(map[string]routeCacheEntry),
 		cidrCache:       make(map[string]routeCacheEntry),
 		resetAfterApply: make(map[string]bool),
-		queue:           make(chan routeWork, 1024),
+		queue:           make(chan routeWork, queueSize),
+		operationSlots:  make(chan struct{}, workers),
 	}
 	for i := 0; i < workers; i++ {
 		rm.wg.Add(1)
@@ -739,20 +763,22 @@ func (rm *RouteManager) worker() {
 func (rm *RouteManager) EnsureIPs(ips []net.IP) { rm.EnsureIPsInTable(ips, 0) }
 
 func routeTargetKey(value string, table int) string {
-	if table == 0 { return value }
-	return strconv.Itoa(table)+"|"+value
+	if table == 0 {
+		return value
+	}
+	return strconv.Itoa(table) + "|" + value
 }
 
-func routeTargetFromKey(key string) (int,string) {
+func routeTargetFromKey(key string) (int, string) {
 	if i := strings.IndexByte(key, '|'); i >= 0 {
 		table, _ := strconv.Atoi(key[:i])
-		return table,key[i+1:]
+		return table, key[i+1:]
 	}
-	return 0,key
+	return 0, key
 }
 
 func (rm *RouteManager) EnsureIPsInTable(ips []net.IP, table int) {
-	rm.ensureIPsInGeneration(ips,table,atomic.LoadUint64(&rm.cacheGeneration))
+	rm.ensureIPsInGeneration(ips, table, atomic.LoadUint64(&rm.cacheGeneration))
 }
 
 func (rm *RouteManager) ensureIPsInGeneration(ips []net.IP, table int, generation uint64) {
@@ -771,7 +797,10 @@ func (rm *RouteManager) ensureIPsInGeneration(ips []net.IP, table int, generatio
 
 		defaultCIDR := defaultCIDRForIP(routeIP)
 		rm.app.routeConfigMu.RLock()
-		if generation != atomic.LoadUint64(&rm.cacheGeneration) { rm.app.routeConfigMu.RUnlock(); return }
+		if generation != atomic.LoadUint64(&rm.cacheGeneration) {
+			rm.app.routeConfigMu.RUnlock()
+			return
+		}
 		covered := rm.backendsCoverIPInTable(routeIP, table)
 		if covered {
 			rm.completeIPApplied(ipString, defaultCIDR, false)
@@ -803,11 +832,15 @@ func (rm *RouteManager) ensureIPsInGeneration(ips []net.IP, table int, generatio
 		}
 		select {
 		case <-rm.ctx.Done():
-			if generation == atomic.LoadUint64(&rm.cacheGeneration) { rm.markIPFailed(ipString, defaultCIDR, time.Now()) }
-		case rm.queue <- routeWork{ip:ipString,generation:generation}:
+			if generation == atomic.LoadUint64(&rm.cacheGeneration) {
+				rm.markIPFailed(ipString, defaultCIDR, time.Now())
+			}
+		case rm.queue <- routeWork{ip: ipString, generation: generation}:
 		default:
 			atomic.AddUint64(&rm.app.routeQueueDrops, 1)
-			if generation == atomic.LoadUint64(&rm.cacheGeneration) { rm.markIPFailed(ipString, defaultCIDR, time.Now()) }
+			if generation == atomic.LoadUint64(&rm.cacheGeneration) {
+				rm.markIPFailed(ipString, defaultCIDR, time.Now())
+			}
 			log.Printf("ROUTE_QUEUE_FULL ip=%s cidr=%s queue_len=%d queue_cap=%d; route will be retried on the next DNS answer", ipString, defaultCIDR, len(rm.queue), cap(rm.queue))
 		}
 	}
@@ -815,13 +848,15 @@ func (rm *RouteManager) ensureIPsInGeneration(ips []net.IP, table int, generatio
 
 // EnsureIPsAndWait ensures routes for the supplied addresses and returns only
 // after every route is present or at least one route attempt has failed.
-func (rm *RouteManager) EnsureIPsAndWait(ips []net.IP) error { return rm.EnsureIPsAndWaitInTable(ips, 0) }
-
-func (rm *RouteManager) EnsureIPsAndWaitInTable(ips []net.IP, table int) error {
-	return rm.ensureIPsAndWaitGeneration(ips,table,atomic.LoadUint64(&rm.cacheGeneration))
+func (rm *RouteManager) EnsureIPsAndWait(ips []net.IP) error {
+	return rm.EnsureIPsAndWaitInTable(ips, 0)
 }
 
-func (rm *RouteManager) ensureIPsAndWaitGeneration(ips []net.IP, table int,generation uint64) error {
+func (rm *RouteManager) EnsureIPsAndWaitInTable(ips []net.IP, table int) error {
+	return rm.ensureIPsAndWaitGeneration(ips, table, atomic.LoadUint64(&rm.cacheGeneration))
+}
+
+func (rm *RouteManager) ensureIPsAndWaitGeneration(ips []net.IP, table int, generation uint64) error {
 	unique := make(map[string]net.IP, len(ips))
 	for _, ip := range ips {
 		routeIP := normalizeRouteIP(ip)
@@ -835,7 +870,11 @@ func (rm *RouteManager) ensureIPsAndWaitGeneration(ips []net.IP, table int,gener
 	for ipString, routeIP := range unique {
 		defaultCIDR := defaultCIDRForIP(routeIP)
 		rm.app.routeConfigMu.RLock()
-		if generation != atomic.LoadUint64(&rm.cacheGeneration) { rm.app.routeConfigMu.RUnlock(); errCh <- context.Canceled; break }
+		if generation != atomic.LoadUint64(&rm.cacheGeneration) {
+			rm.app.routeConfigMu.RUnlock()
+			errCh <- context.Canceled
+			break
+		}
 		covered := rm.backendsCoverIPInTable(routeIP, table)
 		if covered {
 			rm.completeIPApplied(ipString, defaultCIDR, false)
@@ -872,17 +911,25 @@ func (rm *RouteManager) ensureIPsAndWaitGeneration(ips []net.IP, table int,gener
 // processIP serializes all work for one destination IP. A synchronous DNS
 // request can therefore join an already queued asynchronous route operation.
 func (rm *RouteManager) processIP(ctx context.Context, ip string) error {
-	return rm.processIPGeneration(ctx,ip,atomic.LoadUint64(&rm.cacheGeneration))
+	return rm.processIPGeneration(ctx, ip, atomic.LoadUint64(&rm.cacheGeneration))
 }
 
-func (rm *RouteManager) processIPGeneration(ctx context.Context, ip string,generation uint64) error {
-	_, err, _ := rm.processGroup.Do(strconv.FormatUint(generation,10)+"|"+ip, func() (any, error) {
+func (rm *RouteManager) processIPGeneration(ctx context.Context, ip string, generation uint64) error {
+	_, err, _ := rm.processGroup.Do(strconv.FormatUint(generation, 10)+"|"+ip, func() (any, error) {
+		if rm.operationSlots != nil {
+			select {
+			case rm.operationSlots <- struct{}{}:
+				defer func() { <-rm.operationSlots }()
+			case <-rm.ctx.Done():
+				return nil, rm.ctx.Err()
+			}
+		}
 		return nil, rm.processIPOnce(ctx, ip, generation)
 	})
 	return err
 }
 
-func (rm *RouteManager) processIPOnce(ctx context.Context, ip string,generation uint64) error {
+func (rm *RouteManager) processIPOnce(ctx context.Context, ip string, generation uint64) error {
 	if ctx == nil {
 		ctx = rm.app.context()
 	}
@@ -893,7 +940,9 @@ func (rm *RouteManager) processIPOnce(ctx context.Context, ip string,generation 
 	}
 	rm.app.routeConfigMu.RLock()
 	defer rm.app.routeConfigMu.RUnlock()
-	if generation != atomic.LoadUint64(&rm.cacheGeneration) { return context.Canceled }
+	if generation != atomic.LoadUint64(&rm.cacheGeneration) {
+		return context.Canceled
+	}
 	cfg := rm.app.getConfig()
 	table, address := routeTargetFromKey(ip)
 	parsed := normalizeRouteIP(net.ParseIP(address))
@@ -907,7 +956,9 @@ func (rm *RouteManager) processIPOnce(ctx context.Context, ip string,generation 
 		return fmt.Errorf("invalid route IP %q", ip)
 	}
 	addr = addr.Unmap()
-	if rm.observedRouteMissing(addr, table) { return context.Canceled }
+	if rm.observedRouteMissing(addr, table) {
+		return context.Canceled
+	}
 	resolution := hostPrefixResolution(addr)
 	defaultCIDR := resolution.Prefix.String()
 	if rm.backendsCoverAddressInTable(addr, table) {
@@ -917,18 +968,27 @@ func (rm *RouteManager) processIPOnce(ctx context.Context, ip string,generation 
 
 	if cfg.LookupCIDR {
 		atomic.AddUint64(&rm.app.lookupCIDRAttempts, 1)
-		val, _, _ := rm.lookupGroup.Do(ip, func() (any, error) {
-			if rm.backendsCoverAddressInTable(addr, table) {
-				return resolution, nil
-			}
-			resolved, resolveErr := rm.prefixResolver.Resolve(ctx, addr)
-			if resolveErr != nil || resolved.Source != PrefixSourceCymru {
-				atomic.AddUint64(&rm.app.lookupCIDRFailed, 1)
-				return resolution, nil
-			}
-			return resolved, nil
-		})
-		resolution = val.(PrefixResolution)
+		rm.app.routeConfigMu.RUnlock()
+		resolved, resolveErr := rm.app.resolveCymru(ctx, rm.prefixResolver, addr)
+		rm.app.routeConfigMu.RLock()
+		if generation != atomic.LoadUint64(&rm.cacheGeneration) || cfg != rm.app.getConfig() {
+			return context.Canceled
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if rm.observedRouteMissing(addr, table) {
+			return context.Canceled
+		}
+		if rm.backendsCoverAddressInTable(addr, table) {
+			rm.completeIPApplied(ip, defaultCIDR, false)
+			return nil
+		}
+		if resolveErr != nil || resolved.Source != PrefixSourceCymru {
+			atomic.AddUint64(&rm.app.lookupCIDRFailed, 1)
+		} else {
+			resolution = resolved
+		}
 	}
 
 	cidr := resolution.Prefix.String()
@@ -940,7 +1000,7 @@ func (rm *RouteManager) processIPOnce(ctx context.Context, ip string,generation 
 		IP:         addr,
 		Prefix:     resolution.Prefix,
 		ResolvedBy: resolution.Source,
-		Table: table,
+		Table:      table,
 	}
 	cidrKey := routeTargetKey(cidr, table)
 	applyResult, applyErr, _ := rm.applyGroup.Do(cidrKey, func() (any, error) {
@@ -1006,7 +1066,7 @@ func (rm *RouteManager) ensureBackends(ctx context.Context, route RouteIntent) (
 
 	kernel := rm.backendByName(KernelRouteBackendName)
 	defer func() {
-		if err := rm.syncIPSetRoutesLocked(); err != nil {
+		if err := rm.syncIPSetRouteAdditionLocked(route); err != nil {
 			log.Printf("IPSET_ROUTE_PRIORITY_RETRY error=%v", err)
 		}
 	}()
@@ -1118,7 +1178,9 @@ func (rm *RouteManager) backendsCoverIPInTable(ip net.IP, table int) bool {
 	return rm.backendsCoverAddressInTable(addr.Unmap(), table)
 }
 
-func (rm *RouteManager) backendsCoverAddress(addr netip.Addr) bool { return rm.backendsCoverAddressInTable(addr, 0) }
+func (rm *RouteManager) backendsCoverAddress(addr netip.Addr) bool {
+	return rm.backendsCoverAddressInTable(addr, 0)
+}
 
 func (rm *RouteManager) backendsCoverAddressInTable(addr netip.Addr, table int) bool {
 	rm.backendMu.RLock()
@@ -1129,8 +1191,10 @@ func (rm *RouteManager) backendsCoverAddressInTable(addr netip.Addr, table int) 
 		return false
 	}
 	for _, backend := range rm.backends {
-		if scoped, ok := backend.(interface { CoversAddressInTable(netip.Addr, int) bool }); ok {
-			if !scoped.CoversAddressInTable(addr, table) { return false }
+		if scoped, ok := backend.(interface{ CoversAddressInTable(netip.Addr, int) bool }); ok {
+			if !scoped.CoversAddressInTable(addr, table) {
+				return false
+			}
 			continue
 		}
 		if backend == nil || !backend.CoversAddress(addr) {
@@ -1355,8 +1419,29 @@ func (rm *RouteManager) Close() error {
 	return rm.CloseBackends()
 }
 
+// Applied/failed entries are diagnostics, not the authoritative kernel index.
+// Keep pending work and persistent domain ownership intact.
+func (rm *RouteManager) pruneDiagnostics(now time.Time) {
+	cutoff := now.Add(-time.Hour)
+	rm.ipMu.Lock()
+	rm.resetMu.Lock()
+	for ip, e := range rm.ipCache {
+		if e.State != StatePending && !rm.resetAfterApply[ip] && e.UpdatedAt.Before(cutoff) {
+			delete(rm.ipCache, ip)
+		}
+	}
+	rm.resetMu.Unlock()
+	rm.ipMu.Unlock()
+	rm.cidrMu.Lock()
+	for p, e := range rm.cidrCache {
+		if e.State != StatePending && e.UpdatedAt.Before(cutoff) {
+			delete(rm.cidrCache, p)
+		}
+	}
+	rm.cidrMu.Unlock()
+}
 func (rm *RouteManager) ResetCaches() {
-	atomic.AddUint64(&rm.cacheGeneration,1)
+	atomic.AddUint64(&rm.cacheGeneration, 1)
 	rm.ipMu.Lock()
 	rm.ipCache = make(map[string]routeCacheEntry)
 	rm.ipMu.Unlock()
@@ -1613,10 +1698,15 @@ func loadConfigFromQueryer(ctx context.Context, db sqlQueryer, dnsSnapshots []DN
 	if err := readDNSRecordsFrom(ctx, db, cfg); err != nil {
 		return nil, err
 	}
-	if err := cfg.validateDomainPolicies(); err != nil { return nil, err }
+	if err := cfg.validateDomainPolicies(); err != nil {
+		return nil, err
+	}
 	cfg.DNSRecordIndex.finalize()
 	cfg.ListenAddrs = uniqueStrings(cfg.ListenAddrs)
 	cfg.Upstreams = uniqueStrings(cfg.Upstreams)
+	cfg.compileForwardPolicies()
+	summary := summarizeConfig(cfg)
+	cfg.compiledSummary = &summary
 	return cfg, nil
 }
 
@@ -1668,7 +1758,9 @@ func initDB(db *sql.DB) error {
 			return err
 		}
 	}
-	if err := migrateDomainPolicies(db); err != nil { return err }
+	if err := migrateDomainPolicies(db); err != nil {
+		return err
+	}
 	if err := ensureDNSRecordSourceModeColumn(db); err != nil {
 		return err
 	}
@@ -1825,8 +1917,12 @@ func readSpecialDomainsFrom(ctx context.Context, db sqlQueryer, cfg *Config) err
 			continue
 		}
 		policy, err := parseDomainPolicy(kind, target)
-		if err != nil { return fmt.Errorf("domain %s: %w", pattern, err) }
-		if cfg.DomainPolicies == nil { cfg.DomainPolicies = make(map[string]DomainPolicy) }
+		if err != nil {
+			return fmt.Errorf("domain %s: %w", pattern, err)
+		}
+		if cfg.DomainPolicies == nil {
+			cfg.DomainPolicies = make(map[string]DomainPolicy)
+		}
 		cfg.DomainPolicies[pattern] = policy
 		cfg.SpecialDomains[pattern] = struct{}{}
 		if cfg.SpecialDomainMatcher == nil {
@@ -2043,6 +2139,9 @@ func summarizeConfig(cfg *Config) configSummaryView {
 		return configSummaryView{}
 	}
 
+	if cfg.compiledSummary != nil {
+		return *cfg.compiledSummary
+	}
 	summary := configSummaryView{
 		ListenAddrs:          len(cfg.ListenAddrs),
 		DefaultUpstreams:     len(cfg.Upstreams),
@@ -2090,16 +2189,46 @@ func buildForwardPolicy(key, domain string, targets []upstreamTarget) forwardPol
 		fingerprint = append(fingerprint, fmt.Sprintf("%d:%s", target.Priority, upstreamCircuitKey(target.Addr, target.Proto)))
 	}
 	sort.Strings(fingerprint)
+	sorted := append([]upstreamTarget(nil), targets...)
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Priority < sorted[j].Priority })
 	return forwardPolicy{
 		Key:       key,
 		Domain:    domain,
 		CacheKey:  key + "|" + strings.Join(fingerprint, ","),
-		Upstreams: append([]upstreamTarget(nil), targets...),
+		Upstreams: sorted,
+	}
+}
+
+func (cfg *Config) compileForwardPolicies() {
+	cfg.defaultPolicy = buildForwardPolicy("default", "", defaultUpstreamTargets(cfg))
+	cfg.forwardPolicies = make(map[string]forwardPolicy, len(cfg.ForwardZones))
+	for _, zone := range cfg.ForwardZones {
+		if len(zone.Upstreams) == 0 {
+			continue
+		}
+		targets := make([]upstreamTarget, 0, len(zone.Upstreams))
+		for _, u := range zone.Upstreams {
+			targets = append(targets, upstreamTarget{Addr: u.Addr, Proto: u.Proto, Priority: u.Priority})
+		}
+		cfg.forwardPolicies[zone.Domain] = buildForwardPolicy(zone.Domain, zone.Domain, targets)
 	}
 }
 
 func forwardPolicyForName(name string, cfg *Config) forwardPolicy {
 	name = normalizeName(name)
+	if cfg.forwardPolicies != nil {
+		for suffix := name; ; {
+			if policy, ok := cfg.forwardPolicies[suffix]; ok {
+				return policy
+			}
+			i := strings.IndexByte(suffix, '.')
+			if i < 0 {
+				break
+			}
+			suffix = suffix[i+1:]
+		}
+		return cfg.defaultPolicy
+	}
 	var best *ForwardZone
 	for i := range cfg.ForwardZones {
 		zone := &cfg.ForwardZones[i]
@@ -2151,7 +2280,12 @@ func buildListenerSpecs(addrs []string) []listenerSpec {
 	return specs
 }
 
-func (a *App) getConfig() *Config { a.cfgMu.RLock(); defer a.cfgMu.RUnlock(); return a.cfg }
+func (a *App) getConfig() *Config {
+	if cfg := a.cfgPublished.Load(); cfg != nil {
+		return cfg
+	}
+	return a.cfg // immutable initial configuration
+}
 func (a *App) bgpStatus(cfg *Config) bgpStatusView {
 	view := bgpStatusView{State: "disabled"}
 	if cfg == nil {
@@ -2191,25 +2325,26 @@ func (a *App) bgpStatus(cfg *Config) bgpStatusView {
 	return view
 }
 
-func (a *App) setConfig(cfg *Config) { a.cfgMu.Lock(); a.cfg = cfg; a.cfgMu.Unlock() }
+func (a *App) setConfig(cfg *Config) { a.cfgPublished.Store(cfg) }
 
 func (a *App) startCacheCleanup() {
 	go func() {
-		ticker := time.NewTicker(cacheCleanupInterval)
+		ticker := time.NewTicker(cacheCleanupInterval / cacheShardCount)
 		defer ticker.Stop()
+		i := 0
 		for {
 			select {
 			case <-a.context().Done():
 				return
-			case <-ticker.C:
-				now := time.Now()
-				a.cacheMu.Lock()
-				for k, e := range a.cache {
-					if now.After(e.expiration) {
-						delete(a.cache, k)
-					}
+			case now := <-ticker.C:
+				a.responseCache().expireShard(i, now)
+				if i%16 == 0 {
+					a.upstreamPool.expire()
 				}
-				a.cacheMu.Unlock()
+				if i == 0 && a.routeMgr != nil {
+					a.routeMgr.pruneDiagnostics(now)
+				}
+				i = (i + 1) % cacheShardCount
 			}
 		}
 	}()
@@ -2244,9 +2379,13 @@ func (a *App) activateReloadedConfig(ctx context.Context, oldCfg, cfg *Config) e
 	routeCtx, routeCancel := context.WithTimeout(ctx, routeOperationTimeout)
 	defer routeCancel()
 	a.routeConfigMu.Lock()
-	if err:=a.routeMgr.refreshObservedRoutes(routeCtx);err!=nil { log.Printf("ROUTING_STATE_REFRESH_ERROR error=%v",err) }
-	if a.ipsetMgr!=nil && oldCfg!=nil {
-		if err:=a.ipsetMgr.reconcileConfig(oldCfg,true);err!=nil { log.Printf("IPSET_RECONCILE_RETRY error=%v",err) }
+	if err := a.routeMgr.refreshObservedRoutes(routeCtx); err != nil {
+		log.Printf("ROUTING_STATE_REFRESH_ERROR error=%v", err)
+	}
+	if a.ipsetMgr != nil && oldCfg != nil {
+		if err := a.ipsetMgr.reconcileConfig(oldCfg, true); err != nil {
+			log.Printf("IPSET_RECONCILE_RETRY error=%v", err)
+		}
 		a.clearRoutingCaches(a.ipsetMgr.takeDeleted())
 	}
 	oldRoutes := a.routeMgr.snapshotManagedRoutes()
@@ -2544,7 +2683,7 @@ func (a *App) newServer(spec listenerSpec, freeBind bool) (*dns.Server, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &dns.Server{Net: "udp", PacketConn: pc, Handler: handler}, nil
+		return &dns.Server{Net: "udp", PacketConn: pc, Handler: handler, UDPSize: 4096}, nil
 	case "tcp":
 		ln, err := lc.Listen(a.context(), "tcp", spec.Addr)
 		if err != nil {
@@ -2707,6 +2846,11 @@ func (a *App) Close(ctx context.Context) error {
 	}
 
 	var errs []error
+	if a.pprofServer != nil {
+		if err := a.pprofServer.Shutdown(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if a.httpServer != nil {
 		if err := a.httpServer.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errs = append(errs, fmt.Errorf("shutdown admin HTTP server: %w", err))
@@ -2732,6 +2876,7 @@ func (a *App) Close(ctx context.Context) error {
 			errs = append(errs, err)
 		}
 	}
+	a.upstreamPool.close()
 	if a.dohClient != nil {
 		a.dohClient.CloseIdleConnections()
 	}
@@ -3037,9 +3182,15 @@ func (a *App) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 		"reply_before_route":      boolSetting(formBoolean(r, "reply_before_route")),
 		"listener_freebind":       boolSetting(formBoolean(r, "listener_freebind")),
 	}
-	if _, exists := r.PostForm["default_route_table"]; !exists { settings["default_route_table"] = strings.TrimSpace(r.FormValue("route_table")) }
-	if _, exists := r.PostForm["default_ipset"]; !exists { settings["default_ipset"] = stored["default_ipset"] }
-	if _, exists := r.PostForm["ipset_lookup_cidr"]; !exists { settings["ipset_lookup_cidr"] = stored["ipset_lookup_cidr"] }
+	if _, exists := r.PostForm["default_route_table"]; !exists {
+		settings["default_route_table"] = strings.TrimSpace(r.FormValue("route_table"))
+	}
+	if _, exists := r.PostForm["default_ipset"]; !exists {
+		settings["default_ipset"] = stored["default_ipset"]
+	}
+	if _, exists := r.PostForm["ipset_lookup_cidr"]; !exists {
+		settings["ipset_lookup_cidr"] = stored["ipset_lookup_cidr"]
+	}
 	if _, err := parseRoutingSettings(settings); err != nil {
 		renderError(w, http.StatusBadRequest, err)
 		return
@@ -3222,11 +3373,17 @@ func (a *App) handleSpecialAdd(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	policy, err := parseDomainPolicy(r.FormValue("routing_type"), r.FormValue("routing_target"))
-	if err != nil { renderError(w, http.StatusBadRequest, err); return }
+	if err != nil {
+		renderError(w, http.StatusBadRequest, err)
+		return
+	}
 	if err := a.applyConfigMutation(r.Context(), func(conn *sql.Conn) error {
 		_, err := conn.ExecContext(r.Context(), `INSERT INTO special_domains(domain, enabled, routing_type, routing_target) VALUES(?, 1, ?, ?) ON CONFLICT(domain) DO UPDATE SET enabled=1, routing_type=excluded.routing_type, routing_target=excluded.routing_target`, pattern, policy.Type, policy.Target)
 		return err
-	}); err != nil { renderError(w, http.StatusBadRequest, err); return }
+	}); err != nil {
+		renderError(w, http.StatusBadRequest, err)
+		return
+	}
 	redirectAdmin(w, r, "/special-domains")
 }
 func (a *App) handleSpecialDelete(w http.ResponseWriter, r *http.Request) {
@@ -3361,149 +3518,131 @@ func (a *App) listSimple(query string) ([]string, error) {
 	return out, rows.Err()
 }
 func (a *App) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
-	generation:=a.routingGeneration()
+	start := time.Now()
+	a.dnsInflight.Add(1)
+	defer func() { a.dnsInflight.Add(-1); a.dnsDuration.since(start) }()
+	generation := a.routingGeneration()
 	atomic.AddUint64(&a.totalQueries, 1)
 	if req == nil || len(req.Question) != 1 {
 		respondFORMERR(w, req)
 		return
 	}
-
 	q := req.Question[0]
 	name := normalizeName(q.Name)
-
-	if resp := a.localResponse(req, q); resp != nil {
-		cfg := a.getConfig()
-		if err := a.applyIPSetAnswerGeneration(name, q.Qtype, resp.Answer, cfg,generation); err != nil {
-			atomic.AddUint64(&a.servfailCount, 1)
-			log.Printf("IPSET_BEFORE_REPLY_ERROR name=%s error=%v", name, err)
-			respondSERVFAIL(w, req)
-			return
-		}
-		ips := a.routeIPsFromAnswers(name, q.Qtype, resp.Answer, cfg)
-		a.rememberRouteAnswer(name, cfg, ips,generation)
-		table := a.routeTableForName(name, cfg)
-		if cfg.ReplyBeforeRoute {
-			atomic.AddUint64(&a.localAnswers, 1)
-			a.writeDNSResponse(w, req, resp)
-			if len(ips) > 0 {
-				a.routeMgr.ensureIPsInGeneration(ips, table,generation)
-			}
-			return
-		}
-		if len(ips) > 0 {
-			if err := a.routeMgr.ensureIPsAndWaitGeneration(ips, table,generation); err != nil {
-				atomic.AddUint64(&a.servfailCount, 1)
-				log.Printf("ROUTE_BEFORE_REPLY_ERROR name=%s qtype=%s local=true error=%v", name, dns.TypeToString[q.Qtype], err)
-				respondSERVFAIL(w, req)
-				return
-			}
-		}
-		atomic.AddUint64(&a.localAnswers, 1)
-		a.writeDNSResponse(w, req, resp)
-		return
-	}
-
-	cfgForPolicy := a.getConfig()
-	policy := forwardPolicyForName(name, cfgForPolicy)
-	key, err := dnsCacheKey(policy, req)
-	if err != nil {
-		atomic.AddUint64(&a.servfailCount, 1)
-		log.Printf("DNS_CACHE_KEY_ERROR name=%s qtype=%d qclass=%d error=%v", name, q.Qtype, q.Qclass, err)
+	cfg := a.getConfig()
+	if cfg == nil {
 		respondSERVFAIL(w, req)
 		return
 	}
-
-	now := time.Now()
-	a.cacheMu.RLock()
-	entry, cacheHit := a.cache[key]
-	cacheHit = cacheHit && now.Before(entry.expiration)
-	a.cacheMu.RUnlock()
-	if cacheHit {
-		cached := cachedDNSResponse(entry, req.Id, now)
-		if cached == nil {
-			a.cacheMu.Lock()
-			delete(a.cache, key)
-			a.cacheMu.Unlock()
-		} else {
+	if resp := localResponseForConfig(req, q, cfg); resp != nil {
+		if a.replyWithRouting(w, req, resp, name, generation) {
+			atomic.AddUint64(&a.localAnswers, 1)
+		}
+		return
+	}
+	policy := forwardPolicyForName(name, cfg)
+	key, err := dnsCacheKey(policy, req)
+	if err != nil {
+		atomic.AddUint64(&a.servfailCount, 1)
+		respondSERVFAIL(w, req)
+		return
+	}
+	shareable := shareableDNSRequest(req)
+	if shareable {
+		now := time.Now()
+		if e, ok := a.responseCache().get(key, now); ok {
 			atomic.AddUint64(&a.cacheHits, 1)
-			cfg := a.getConfig()
-			if err := a.applyIPSetAnswerGeneration(name, q.Qtype, cached.Answer, cfg,generation); err != nil {
-				atomic.AddUint64(&a.servfailCount, 1)
-				log.Printf("IPSET_BEFORE_REPLY_ERROR name=%s error=%v", name, err)
-				respondSERVFAIL(w, req)
-				return
-			}
-			ips := a.routeIPsFromAnswers(name, q.Qtype, cached.Answer, cfg)
-			a.rememberRouteAnswer(name, cfg, ips,generation)
-			table := a.routeTableForName(name, cfg)
-			if cfg.ReplyBeforeRoute {
-				a.writeDNSResponse(w, req, cached)
-				if len(ips) > 0 {
-					a.routeMgr.ensureIPsInGeneration(ips, table,generation)
-				}
-				return
-			}
-			if len(ips) > 0 {
-				if err := a.routeMgr.ensureIPsAndWaitGeneration(ips, table,generation); err != nil {
-					atomic.AddUint64(&a.servfailCount, 1)
-					log.Printf("ROUTE_BEFORE_REPLY_ERROR name=%s qtype=%s cached=true error=%v", name, dns.TypeToString[q.Qtype], err)
-					respondSERVFAIL(w, req)
-					return
-				}
-			}
-			a.writeDNSResponse(w, req, cached)
+			a.replyWithRouting(w, req, cachedDNSResponse(e, req.Id, now), name, generation)
 			return
 		}
 	}
 	atomic.AddUint64(&a.cacheMisses, 1)
-
-	resp, err := a.forwardDNSWithPolicy(req, policy)
-	if err != nil {
+	var resp *dns.Msg
+	if shareable {
+		// Generation in the flight key prevents new DNS requests from joining
+		// work that started before manual route deletion or a configuration change.
+		flightKey := strconv.FormatUint(generation, 10) + "|" + key
+		v, forwardErr, shared := a.forwardGroup.Do(flightKey, func() (any, error) {
+			if e, ok := a.responseCache().get(key, time.Now()); ok {
+				return cachedDNSResponse(e, req.Id, time.Now()), nil
+			}
+			r, e := a.forwardDNSWithPolicy(req, policy)
+			if e == nil {
+				a.cacheResponse(key, r, generation, time.Now())
+			}
+			return r, e
+		})
+		if shared {
+			atomic.AddUint64(&a.sharedForwards, 1)
+		}
+		err = forwardErr
+		if err == nil {
+			resp = v.(*dns.Msg)
+			if shared {
+				resp = resp.Copy()
+			}
+		}
+	} else {
+		resp, err = a.forwardDNSWithPolicy(req, policy)
+	}
+	if err != nil || resp == nil {
+		if err == nil {
+			err = errors.New("empty upstream DNS response")
+		}
 		atomic.AddUint64(&a.forwardErrors, 1)
 		atomic.AddUint64(&a.servfailCount, 1)
 		a.logForwardError(name, q.Qtype, err)
 		respondSERVFAIL(w, req)
 		return
 	}
-	resp.Id = req.Id
-
-	if minTTL, ok := minimumCacheTTL(resp); ok && minTTL > 0 {
-		storedAt := time.Now()
-		a.cacheMu.Lock()
-		if generation==a.routingGeneration(){a.cache[key] = cacheEntry{msg: resp.Copy(), storedAt: storedAt, expiration: storedAt.Add(time.Duration(minTTL) * time.Second)}}
-		a.cacheMu.Unlock()
+	if a.replyWithRouting(w, req, resp, name, generation) {
+		atomic.AddUint64(&a.forwardedOK, 1)
 	}
+}
 
+// A normal DNS answer never waits for the routing subsystem's global lock.
+// Only enabled special-domain policies enter the generation-checked route path.
+func (a *App) replyWithRouting(w dns.ResponseWriter, req, resp *dns.Msg, name string, generation uint64) bool {
 	cfg := a.getConfig()
-	if err := a.applyIPSetAnswerGeneration(name, q.Qtype, resp.Answer, cfg,generation); err != nil {
-		atomic.AddUint64(&a.servfailCount, 1)
-		log.Printf("IPSET_BEFORE_REPLY_ERROR name=%s error=%v", name, err)
-		respondSERVFAIL(w, req)
-		return
+	qtype := req.Question[0].Qtype
+	policy, special := cfg.domainPolicy(name)
+	if !special || !a.routeEnabledForQuestion(qtype, cfg) {
+		a.writeDNSResponse(w, req, resp)
+		return true
 	}
-	ips := a.routeIPsFromAnswers(name, q.Qtype, resp.Answer, cfg)
-	a.rememberRouteAnswer(name, cfg, ips,generation)
-	table := a.routeTableForName(name, cfg)
-
+	fail := func(err error) bool {
+		atomic.AddUint64(&a.servfailCount, 1)
+		log.Printf("ROUTING_BEFORE_REPLY_ERROR name=%s error=%v", name, err)
+		respondSERVFAIL(w, req)
+		return false
+	}
+	if policy.Type == domainIPSet {
+		if err := a.applyIPSetAnswerGeneration(name, qtype, resp.Answer, cfg, generation); err != nil {
+			return fail(err)
+		}
+		a.writeDNSResponse(w, req, resp)
+		return true
+	}
+	ips := a.routeIPsFromAnswers(name, qtype, resp.Answer, cfg)
+	if len(ips) == 0 {
+		a.writeDNSResponse(w, req, resp)
+		return true
+	}
+	if a.routeMgr == nil {
+		return fail(errors.New("route manager not initialized"))
+	}
+	a.rememberRouteAnswer(name, cfg, ips, generation)
+	table := policy.table(cfg)
 	if cfg.ReplyBeforeRoute {
 		a.writeDNSResponse(w, req, resp)
-		atomic.AddUint64(&a.forwardedOK, 1)
-		if len(ips) > 0 {
-			a.routeMgr.ensureIPsInGeneration(ips, table,generation)
-		}
-		return
+		a.routeMgr.ensureIPsInGeneration(ips, table, generation)
+		return true
 	}
-
-	if len(ips) > 0 {
-		if err := a.routeMgr.ensureIPsAndWaitGeneration(ips, table,generation); err != nil {
-			atomic.AddUint64(&a.servfailCount, 1)
-			log.Printf("ROUTE_BEFORE_REPLY_ERROR name=%s qtype=%s cached=false error=%v", name, dns.TypeToString[q.Qtype], err)
-			respondSERVFAIL(w, req)
-			return
-		}
+	if err := a.routeMgr.ensureIPsAndWaitGeneration(ips, table, generation); err != nil {
+		return fail(err)
 	}
 	a.writeDNSResponse(w, req, resp)
-	atomic.AddUint64(&a.forwardedOK, 1)
+	return true
 }
 
 func minimumCacheTTL(msg *dns.Msg) (uint32, bool) {
@@ -3535,6 +3674,9 @@ func dnsCacheKey(policy forwardPolicy, req *dns.Msg) (string, error) {
 	if req == nil || len(req.Question) != 1 {
 		return "", fmt.Errorf("DNS cache requires exactly one question")
 	}
+	if fast, ok := fastDNSCacheKey(policy, req); ok {
+		return fast, nil
+	}
 	copyReq := req.Copy()
 	copyReq.Id = 0
 	copyReq.Compress = false
@@ -3544,7 +3686,7 @@ func dnsCacheKey(policy forwardPolicy, req *dns.Msg) (string, error) {
 		return "", fmt.Errorf("pack DNS cache key: %w", err)
 	}
 	digest := sha256.Sum256(wire)
-	return fmt.Sprintf("%s|%x", policy.CacheKey, digest), nil
+	return policy.CacheKey + "\x00W" + string(digest[:]), nil
 }
 
 func cachedDNSResponse(entry cacheEntry, requestID uint16, now time.Time) *dns.Msg {
@@ -3588,8 +3730,11 @@ func ageRRSection(records []dns.RR, elapsed uint32) {
 }
 
 func (a *App) localResponse(req *dns.Msg, q dns.Question) *dns.Msg {
+	return localResponseForConfig(req, q, a.getConfig())
+}
+func localResponseForConfig(req *dns.Msg, q dns.Question, cfg *Config) *dns.Msg {
 	name := normalizeName(q.Name)
-	records := a.findLocalRecords(name, q.Qtype)
+	records := findLocalRecordsForConfig(cfg, name, q.Qtype)
 	if len(records) == 0 {
 		return nil
 	}
@@ -3621,7 +3766,9 @@ func (a *App) localResponse(req *dns.Msg, q dns.Question) *dns.Msg {
 	return resp
 }
 func (a *App) findLocalRecords(name string, qtype uint16) []LocalRecord {
-	cfg := a.getConfig()
+	return findLocalRecordsForConfig(a.getConfig(), name, qtype)
+}
+func findLocalRecordsForConfig(cfg *Config, name string, qtype uint16) []LocalRecord {
 	var m map[string][]LocalRecord
 	switch qtype {
 	case dns.TypeA:
@@ -3634,9 +3781,13 @@ func (a *App) findLocalRecords(name string, qtype uint16) []LocalRecord {
 	if recs, ok := m[name]; ok && len(recs) > 0 {
 		return recs
 	}
-	parts := strings.Split(name, ".")
-	for i := 1; i < len(parts); i++ {
-		wc := "*." + strings.Join(parts[i:], ".")
+	for suffix := name; ; {
+		i := strings.IndexByte(suffix, '.')
+		if i < 0 {
+			break
+		}
+		suffix = suffix[i+1:]
+		wc := "*." + suffix
 		if recs, ok := m[wc]; ok && len(recs) > 0 {
 			return recs
 		}
@@ -3883,6 +4034,7 @@ func upstreamCircuitProtoLabel(rawAddr, configuredProto string) string {
 }
 
 func (a *App) syncUpstreamCircuits(cfg *Config) {
+	a.upstreamPool.configure(cfg)
 	targets := allConfiguredUpstreamTargets(cfg)
 	wanted := make(map[string]struct{}, len(targets))
 
@@ -4019,6 +4171,14 @@ func (a *App) completeUpstreamDNSFailure(attempt upstreamCircuitAttempt) {
 	// so it closes the circuit but is not counted as a useful answer. The caller
 	// may continue to another upstream without penalizing this circuit.
 	a.completeUpstreamTransportSuccess(attempt, false)
+}
+
+func (a *App) abandonUpstreamAttempt(attempt upstreamCircuitAttempt) {
+	a.upstreamMu.Lock()
+	defer a.upstreamMu.Unlock()
+	if c := a.upstreamCircuits[attempt.Key]; c != nil && c.Generation == attempt.Generation && attempt.HalfOpen {
+		c.ProbeInFlight = false
+	}
 }
 
 func (a *App) completeUpstreamFailure(attempt upstreamCircuitAttempt, err error) {
@@ -4181,6 +4341,13 @@ func (a *App) forwardDNSWithPolicyContext(ctx context.Context, req *dns.Msg, pol
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	start := time.Now()
+	defer a.upstreamDuration.since(start)
+	if a.upstreamTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, a.upstreamTimeout)
+		defer cancel()
+	}
 	a.recordForwardPolicy(policy.Key, "selected")
 	if len(policy.Upstreams) == 0 {
 		a.recordForwardPolicy(policy.Key, "error")
@@ -4194,6 +4361,10 @@ func (a *App) forwardDNSWithPolicyContext(ctx context.Context, req *dns.Msg, pol
 	var lastRetryableResponse *dns.Msg
 	attempted := 0
 	for _, target := range orderedUpstreamTargets(policy.Upstreams) {
+		if ctx.Err() != nil {
+			attemptErrors = append(attemptErrors, ctx.Err().Error())
+			break
+		}
 		configuredProto := canonicalUpstreamProto(target.Proto)
 		proto, endpoint, err := resolveUpstream(target.Addr, configuredProto)
 		if err != nil {
@@ -4215,16 +4386,30 @@ func (a *App) forwardDNSWithPolicyContext(ctx context.Context, req *dns.Msg, pol
 		var resp *dns.Msg
 		exchangeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		if proto == "https" {
-			resp, err = a.exchangeDoH(exchangeCtx, req, endpoint)
+			query := req
+			if shareableDNSRequest(req) {
+				query = req.Copy()
+				query.Id = 0
+			}
+			resp, err = a.exchangeDoH(exchangeCtx, query, endpoint)
+			if err == nil && shareableDNSRequest(req) {
+				err = validUpstreamAnswer(query, resp)
+			}
 		} else {
-			resp, err = exchangeClassicDNS(exchangeCtx, req, proto, endpoint)
+			resp, err = a.exchangeClassic(exchangeCtx, req, proto, endpoint)
 		}
 		cancel()
 		if err != nil {
+			if ctx.Err() != nil {
+				a.abandonUpstreamAttempt(attempt)
+				attemptErrors = append(attemptErrors, ctx.Err().Error())
+				break
+			}
 			a.completeUpstreamFailure(attempt, err)
 			attemptErrors = append(attemptErrors, fmt.Sprintf("%s[%s]: %v", endpoint, proto, err))
 			continue
 		}
+		resp.Id = req.Id
 		if resp.Rcode == dns.RcodeServerFailure || resp.Rcode == dns.RcodeRefused {
 			a.completeUpstreamDNSFailure(attempt)
 			lastRetryableResponse = resp
@@ -4279,7 +4464,9 @@ func (a *App) logForwardError(name string, qtype uint16, err error) {
 
 func orderedUpstreamTargets(upstreams []upstreamTarget) []upstreamTarget {
 	res := append([]upstreamTarget(nil), upstreams...)
-	sort.SliceStable(res, func(i, j int) bool { return res[i].Priority < res[j].Priority })
+	if !sort.SliceIsSorted(res, func(i, j int) bool { return res[i].Priority < res[j].Priority }) {
+		sort.SliceStable(res, func(i, j int) bool { return res[i].Priority < res[j].Priority })
+	}
 	for start := 0; start < len(res); {
 		end := start + 1
 		for end < len(res) && res[end].Priority == res[start].Priority {
@@ -4365,7 +4552,11 @@ func (a *App) lookupCymruTXT(ctx context.Context, queryName string) ([]string, e
 	req.RecursionDesired = true
 
 	cfg := a.getConfig()
-	resp, err := a.forwardDNSWithPolicyContext(ctx, req, buildForwardPolicy("default", "", defaultUpstreamTargets(cfg)))
+	policy := cfg.defaultPolicy
+	if cfg.forwardPolicies == nil {
+		policy = buildForwardPolicy("default", "", defaultUpstreamTargets(cfg))
+	}
+	resp, err := a.forwardDNSWithPolicyContext(ctx, req, policy)
 	if err != nil {
 		return nil, err
 	}
@@ -4401,10 +4592,19 @@ func writeDNSResponse(w dns.ResponseWriter, req, resp *dns.Msg) error {
 	if resp == nil {
 		return fmt.Errorf("nil DNS response")
 	}
+	return writeOwnedDNSResponse(w, req, resp.Copy())
+}
+func writeOwnedDNSResponse(w dns.ResponseWriter, req, resp *dns.Msg) error {
+	if resp == nil {
+		return fmt.Errorf("nil DNS response")
+	}
 
-	out := resp.Copy()
+	out := resp
 	if req != nil {
 		out.Id = req.Id
+		if shareableDNSRequest(req) && len(out.Question) == 1 {
+			out.Question[0] = req.Question[0]
+		}
 	}
 
 	if !isUDPResponseWriter(w) {
@@ -4439,7 +4639,7 @@ func writeDNSResponse(w dns.ResponseWriter, req, resp *dns.Msg) error {
 }
 
 func (a *App) writeDNSResponse(w dns.ResponseWriter, req, resp *dns.Msg) {
-	if err := writeDNSResponse(w, req, resp); err != nil {
+	if err := writeOwnedDNSResponse(w, req, resp); err != nil {
 		name := ""
 		qtype := uint16(0)
 		if req != nil && len(req.Question) > 0 {
@@ -4490,37 +4690,14 @@ func respondFORMERR(w dns.ResponseWriter, req *dns.Msg) {
 }
 
 func (a *App) resetConntrackForIP(ipString string) {
-	ip := normalizeRouteIP(net.ParseIP(ipString))
-	if ip == nil {
-		atomic.AddUint64(&a.conntrackResetErrors, 1)
-		log.Printf("CONNTRACK_RESET_ERROR ip=%q error=invalid_ip", ipString)
-		return
-	}
-
-	familyName := "ipv6"
-	family := netlink.InetFamily(syscall.AF_INET6)
-	if ip4 := ip.To4(); ip4 != nil {
-		ip = ip4
-		familyName = "ipv4"
-		family = netlink.InetFamily(syscall.AF_INET)
-	}
-
-	atomic.AddUint64(&a.conntrackResetAttempts, 1)
-	deleted, err := netlink.ConntrackDeleteFilter(
-		netlink.ConntrackTable,
-		family,
-		conntrackIPFilter{ip: ip},
-	)
+	addr, err := netip.ParseAddr(ipString)
 	if err != nil {
 		atomic.AddUint64(&a.conntrackResetErrors, 1)
-		log.Printf("CONNTRACK_RESET_ERROR ip=%s family=%s error=%v", ip.String(), familyName, err)
+		log.Printf("CONNTRACK_RESET_ERROR ip=%q error=%v", ipString, err)
 		return
 	}
-
-	atomic.AddUint64(&a.conntrackResetDeleted, uint64(deleted))
-	if deleted > 0 {
-		log.Printf("CONNTRACK_RESET ip=%s family=%s deleted=%d", ip.String(), familyName, deleted)
-	}
+	atomic.AddUint64(&a.conntrackResetAttempts, 1)
+	a.queueConntrackReset(addr.Unmap())
 }
 
 func (a *App) recordRouteAddError(ip, cidr string, routeErr, reloadErr error, recovered bool) {
@@ -4797,9 +4974,7 @@ func (a *App) statsSnapshot() statsData {
 	kernelRouteSnapshot := a.routeMgr.BackendSnapshotSizeByName(KernelRouteBackendName)
 	a.routeConfigMu.RUnlock()
 
-	a.cacheMu.RLock()
-	cacheEntries := len(a.cache)
-	a.cacheMu.RUnlock()
+	cacheEntries := a.responseCache().len()
 	a.srvMu.Lock()
 	activeListeners := len(a.servers)
 	pendingListeners := len(a.pendingListeners)
@@ -4951,6 +5126,7 @@ func (a *App) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	counter("dns_route_route_add_total", s.RouteAdds, "successful kernel route replacement operations; legacy metric name")
 	counter("dns_route_route_add_errors_total", s.RouteAddErrors, "failed kernel route replacement operations; legacy metric name")
 	counter("dns_route_route_queue_drops_total", s.RouteQueueDrops, "route requests dropped because the route worker queue was full")
+	counter("dns_route_conntrack_batches_total", atomic.LoadUint64(&a.conntrackBatches), "conntrack table scans grouped by family")
 	counter("dns_route_conntrack_reset_attempts_total", s.ConntrackResetAttempts, "conntrack reset attempts after an early DNS reply and route installation")
 	counter("dns_route_conntrack_reset_deleted_total", s.ConntrackResetDeleted, "conntrack flows deleted after destination route installation")
 	counter("dns_route_conntrack_reset_errors_total", s.ConntrackResetErrors, "conntrack reset errors")
@@ -4959,6 +5135,24 @@ func (a *App) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	counter("dns_route_listener_starts_total", s.ListenerStarts, "listeners successfully started")
 	counter("dns_route_listener_recoveries_total", s.ListenerRecoveries, "pending listeners that later started successfully")
 	counter("dns_route_forward_errors_total", s.ForwardErrors, "forward errors")
+	a.dnsDuration.write(w, "dns_route_dns_request_duration_seconds", "client DNS request latency")
+	a.upstreamDuration.write(w, "dns_route_upstream_request_duration_seconds", "upstream policy execution latency")
+	a.cymruDuration.write(w, "dns_route_cymru_lookup_duration_seconds", "actual Cymru resolver calls")
+	a.kernelPollDuration.write(w, "dns_route_kernel_reconcile_duration_seconds", "periodic kernel routing state refresh")
+	a.ipsetPollDuration.write(w, "dns_route_ipset_reconcile_duration_seconds", "periodic IPSet state refresh")
+	gauge("dns_route_dns_inflight_requests", a.dnsInflight.Load(), "DNS requests currently being handled")
+	gauge("dns_route_route_queue_length", len(a.routeMgr.queue), "queued asynchronous route work")
+	counter("dns_route_cache_evictions_total", atomic.LoadUint64(&a.cacheEvictions), "cache entries evicted by capacity")
+	counter("dns_route_singleflight_shared_total", atomic.LoadUint64(&a.sharedForwards), "DNS callers sharing an upstream result")
+	c := a.cymruState()
+	counter("dns_route_cymru_cache_hits_total", c.hits.Load(), "Cymru cache hits")
+	counter("dns_route_cymru_cache_misses_total", c.misses.Load(), "Cymru cache misses")
+	counter("dns_route_cymru_lookups_total", c.lookups.Load(), "actual Cymru lookups")
+	counter("dns_route_cymru_lookup_failures_total", c.failures.Load(), "failed Cymru lookups")
+	counter("dns_route_cymru_shared_total", c.shared.Load(), "Cymru callers sharing a resolver result")
+	counter("dns_route_upstream_stream_connections_opened_total", a.upstreamPool.opened.Load(), "TCP or TLS connections opened")
+	counter("dns_route_upstream_stream_connections_reused_total", a.upstreamPool.reused.Load(), "TCP or TLS connections reused")
+
 	fmt.Fprintf(w, "# HELP dns_route_lookup_cidr_total Team Cymru BGP prefix lookup counters; legacy metric name\n# TYPE dns_route_lookup_cidr_total counter\n")
 	fmt.Fprintf(w, "dns_route_lookup_cidr_total{result=\"attempts\"} %d\n", s.LookupCIDRAttempts)
 	fmt.Fprintf(w, "dns_route_lookup_cidr_total{result=\"failed\"} %d\n", s.LookupCIDRFailed)

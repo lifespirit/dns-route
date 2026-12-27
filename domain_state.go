@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"sync/atomic"
+	"time"
 
 	"github.com/miekg/dns"
 )
@@ -59,21 +60,6 @@ func (a *App) rememberDomainBinding(name string, addr netip.Addr, binding domain
 	a.domainBindings[domainAddress{normalizeName(name), addr.Unmap()}] = binding
 }
 
-func (a *App) lookupIPSetPrefix(addr netip.Addr) (netip.Prefix, bool) {
-	a.domainMu.Lock()
-	defer a.domainMu.Unlock()
-	p, ok := a.ipsetPrefixes[addr]
-	return p, ok
-}
-func (a *App) rememberIPSetPrefix(addr netip.Addr, p netip.Prefix) {
-	a.domainMu.Lock()
-	defer a.domainMu.Unlock()
-	if a.ipsetPrefixes == nil {
-		a.ipsetPrefixes = make(map[netip.Addr]netip.Prefix)
-	}
-	a.ipsetPrefixes[addr] = p
-}
-
 func (a *App) routingGeneration() uint64 {
 	if a.routeMgr == nil {
 		return 0
@@ -117,14 +103,12 @@ func (a *App) clearRoutingCaches(removed []netip.Prefix) {
 			}
 		}
 	}
-	a.ipsetPrefixes = nil
 	a.domainMu.Unlock()
+	a.cymruState().clear()
 	if a.routeMgr != nil {
 		a.routeMgr.ResetCaches()
 	}
-	a.cacheMu.Lock()
-	a.cache = make(map[string]cacheEntry)
-	a.cacheMu.Unlock()
+	a.clearDNSCache()
 }
 
 func (a *App) routeBindings() map[domainAddress]domainBinding {
@@ -144,9 +128,7 @@ func (a *App) migrateDomainBindings(ctx context.Context, oldCfg, cfg *Config, ol
 	if oldCfg == nil || cfg == nil || a.routeMgr == nil || a.ipsetMgr == nil {
 		return
 	}
-	a.domainMu.Lock()
-	a.ipsetPrefixes = nil
-	a.domainMu.Unlock()
+	a.cymruState().clear()
 	bindings := a.routeBindings()
 	var oldSets []domainBinding
 	var release []RouteIntent
@@ -174,7 +156,7 @@ func (a *App) migrateDomainBindings(ctx context.Context, oldCfg, cfg *Config, ol
 		case domainRoute:
 			resolved := hostPrefixResolution(key.addr)
 			if cfg.LookupCIDR && a.routeMgr.prefixResolver != nil {
-				if candidate, e := a.routeMgr.prefixResolver.Resolve(ctx, key.addr); e == nil {
+				if candidate, e := a.resolveCymru(ctx, a.routeMgr.prefixResolver, key.addr); e == nil {
 					resolved = candidate
 				}
 			}
@@ -245,15 +227,19 @@ func (a *App) pollRoutingState() {
 	ctx, cancel := context.WithTimeout(a.context(), routeOperationTimeout)
 	defer cancel()
 	if a.routeMgr != nil {
+		start := time.Now()
 		if err := a.routeMgr.refreshObservedRoutes(ctx); err != nil {
 			log.Printf("ROUTING_STATE_REFRESH_ERROR error=%v", err)
 		}
+		a.kernelPollDuration.since(start)
 	}
 	if a.ipsetMgr != nil {
+		start := time.Now()
 		if err := a.ipsetMgr.reconcileConfig(a.getConfig(), true); err != nil {
 			log.Printf("IPSET_RECONCILE_RETRY error=%v", err)
 		}
 		a.clearRoutingCaches(a.ipsetMgr.takeDeleted())
+		a.ipsetPollDuration.since(start)
 	}
 }
 
@@ -278,10 +264,15 @@ func (rm *RouteManager) snapshotManagedRoutes() []RouteIntent {
 	return rm.managedRouteIntentsLocked()
 }
 
-func routeIntentMap(routes []RouteIntent) map[string]RouteIntent {
-	out := make(map[string]RouteIntent, len(routes))
+type observedRouteKey struct {
+	table  int
+	prefix netip.Prefix
+}
+
+func routeIntentMap(routes []RouteIntent) map[observedRouteKey]RouteIntent {
+	out := make(map[observedRouteKey]RouteIntent, len(routes))
 	for _, r := range routes {
-		out[routeTargetKey(r.Prefix.String(), r.Table)] = r
+		out[observedRouteKey{r.Table, r.Prefix.Masked()}] = r
 	}
 	return out
 }
@@ -293,7 +284,7 @@ func (rm *RouteManager) rememberObservedRoutesLocked() []netip.Prefix {
 	rm.observedMu.Lock()
 	defer rm.observedMu.Unlock()
 	if rm.observedRoutes == nil {
-		rm.observedRoutes = make(map[string]RouteIntent)
+		rm.observedRoutes = make(map[observedRouteKey]RouteIntent)
 	}
 	if kernel, ok := rm.backendByName(KernelRouteBackendName).(*KernelRouteBackend); ok {
 		for key, r := range routeIntentMap(kernel.ManagedRouteIntents()) {
@@ -321,24 +312,50 @@ func (rm *RouteManager) observedRouteMissing(addr netip.Addr, table int) bool {
 	}
 	rm.observedMu.Lock()
 	defer rm.observedMu.Unlock()
-	// If there is no corresponding previously observed route, this is a
-	// genuinely new DNS answer, not a stale request for deleted coverage.
-	var candidates []RouteIntent
-	for _, r := range rm.observedRoutes {
-		if r.Table == table && r.Prefix.Contains(addr) {
-			candidates = append(candidates, r)
+	known := false
+	for bits := addr.BitLen(); bits > 0; bits-- {
+		p := netip.PrefixFrom(addr, bits).Masked()
+		if _, ok := rm.observedRoutes[observedRouteKey{table, p}]; ok {
+			known = true
+			if kernel.hasManaged(p, table) {
+				return false
+			}
 		}
 	}
-	if len(candidates) == 0 {
-		return false
+	return known
+}
+
+// Only new covering DNS-owned prefixes need to affect the ipset hot path.
+// Full reconciliation is still performed at startup/reload and every poll.
+func (rm *RouteManager) syncIPSetRouteAdditionLocked(route RouteIntent) error {
+	if rm.app == nil || rm.app.ipsetMgr == nil {
+		return nil
 	}
-	current := routeIntentMap(kernel.ManagedRouteIntents())
-	for _, r := range candidates {
-		if _, ok := current[routeTargetKey(r.Prefix.String(), r.Table)]; ok {
-			return false
+	rm.prioritySyncMu.Lock()
+	defer rm.prioritySyncMu.Unlock()
+	kernel, ok := rm.backendByName(KernelRouteBackendName).(*KernelRouteBackend)
+	if !ok {
+		return nil
+	}
+	table := route.Table
+	if table == 0 {
+		table = effectiveRouteTable(rm.app.getConfig().RouteTable)
+	}
+	prefixes := kernel.managedCovering(route.IP, table)
+	rm.observedMu.Lock()
+	if rm.observedRoutes == nil {
+		rm.observedRoutes = make(map[observedRouteKey]RouteIntent)
+	}
+	var added []netip.Prefix
+	for _, p := range prefixes {
+		k := observedRouteKey{table, p}
+		if _, known := rm.observedRoutes[k]; !known {
+			rm.observedRoutes[k] = RouteIntent{IP: p.Addr(), Prefix: p, Table: table, ResolvedBy: PrefixSourceKernel}
+			added = append(added, p)
 		}
 	}
-	return true
+	rm.observedMu.Unlock()
+	return rm.app.ipsetMgr.addRoutePrefixes(added)
 }
 func (rm *RouteManager) refreshObservedRoutes(ctx context.Context) error {
 	rm.backendMu.Lock()
