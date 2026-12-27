@@ -57,12 +57,14 @@ func TestDNSLoopbackLoad(t *testing.T) {
 	if c, ok := any(cfg).(interface{ compileForwardPolicies() }); ok {
 		c.compileForwardPolicies()
 	}
-	a := &App{cfg: cfg, dnsMaxInflight: 4096, forwardGate: newAdmissionGate(512), routingGate: newAdmissionGate(512)}
+	values := map[string]string{}
 	if os.Getenv("DNS_ROUTE_LOAD_UNLIMITED") == "1" {
-		a.dnsMaxInflight = 0
-		a.forwardGate = nil
-		a.routingGate = nil
+		values["dns_max_inflight"] = "0"
+		values["dns_max_forward_inflight"] = "0"
+		values["dns_max_routing_inflight"] = "0"
 	}
+	a := &App{cfg: cfg, performance: mustPerformanceRuntime(t, mustPerformance(t, values), nil),
+		forwardGate: &admissionGate{}, routingGate: &admissionGate{}}
 	a.syncUpstreamCircuits(cfg)
 	endpoint, stopDNS := startServer(a.handleDNS)
 	defer stopDNS()

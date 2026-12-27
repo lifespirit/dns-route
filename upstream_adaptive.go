@@ -74,12 +74,12 @@ func (a *App) tryUpstream(ctx context.Context, req *dns.Msg, target upstreamTarg
 // Keep priorities strict. The optional selector ranks only equivalent
 // priority entries. Periodic exploration and due half-open probes prevent
 // a slow or previously unavailable server from being starved.
-func (a *App) orderUpstreamTargets(targets []upstreamTarget) []upstreamTarget {
+func (a *App) orderUpstreamTargets(targets []upstreamTarget, adaptive bool) []upstreamTarget {
 	if len(targets) < 2 {
 		return targets
 	}
 	out := orderedUpstreamTargets(targets)
-	if !a.upstreamAdaptive || len(out) < 2 {
+	if !adaptive || len(out) < 2 {
 		return out
 	}
 	type score struct {
@@ -133,6 +133,10 @@ type racedOutcome struct {
 // Keep the global slot until BOTH network goroutines exit, even if a losing
 // transport doesn't observe cancellation immediately.
 func (a *App) raceUpstreams(ctx context.Context, req *dns.Msg, first, second upstreamTarget) ([]upstreamOutcome, int) {
+	return a.raceUpstreamsWithDelay(ctx, req, first, second, a.upstreamHedgeDelay)
+}
+
+func (a *App) raceUpstreamsWithDelay(ctx context.Context, req *dns.Msg, first, second upstreamTarget, delay time.Duration) ([]upstreamOutcome, int) {
 	raceCtx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	defer func() { cancel(); go func() { wg.Wait(); releaseSlot(a.hedgeSlots) }() }()
@@ -142,7 +146,7 @@ func (a *App) raceUpstreams(ctx context.Context, req *dns.Msg, first, second ups
 		go func() { defer wg.Done(); results <- racedOutcome{a.tryUpstream(raceCtx, req, t), secondary} }()
 	}
 	start(first, false)
-	timer := time.NewTimer(a.upstreamHedgeDelay)
+	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():

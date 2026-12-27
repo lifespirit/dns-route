@@ -60,6 +60,45 @@
   <div class="d-flex justify-content-end mt-3"><button class="btn btn-primary" type="submit">Save settings</button></div>
 </form>
 
+<form method="post" action="/settings/performance/save" id="performance" class="section-gap">
+  <div class="section-title-row">
+    <h2 class="h4 mb-0">Performance</h2>
+    <button class="btn btn-primary" type="submit">Save performance settings</button>
+  </div>
+  <p class="form-text">Live settings apply to new work immediately. Restart settings take effect after restarting dns-route. Explicit command-line options override saved values.</p>
+  <div class="row g-3 settings-grid">
+    {{range .PerformanceGroups}}
+    <div class="col-xl-6">
+      <section class="card">
+        <h3>{{.Name}}</h3>
+        {{range .Fields}}
+        <div class="field-row">
+          <label for="perf-{{.Key}}" class="form-label">{{.Label}}</label>
+          <div class="field-control">
+            {{if eq .Kind "bool"}}
+            <select class="form-select" id="perf-{{.Key}}" name="{{.Key}}">
+              <option value="false" {{if eq .Value "false"}}selected{{end}}>Disabled</option>
+              <option value="true" {{if eq .Value "true"}}selected{{end}}>Enabled</option>
+            </select>
+            {{else if or (eq .Kind "int") (eq .Kind "int64")}}
+            <input class="form-control" id="perf-{{.Key}}" type="number" min="{{.Min}}" step="1" name="{{.Key}}" value="{{.Value}}" required>
+            {{else}}
+            <input class="form-control" id="perf-{{.Key}}" type="text" name="{{.Key}}" value="{{.Value}}" {{if eq .Kind "duration"}}required{{end}}>
+            {{end}}
+            <div class="form-text">{{.Help}} {{if .Live}}Live.{{else}}Restart required.{{end}}</div>
+            {{if .Overridden}}<div class="form-text text-warning">CLI override — active: {{if .Active}}{{.Active}}{{else}}disabled{{end}}</div>
+            {{else if .Pending}}<div class="form-text text-warning">Pending restart — active: {{if .Active}}{{.Active}}{{else}}disabled{{end}}</div>
+            {{else if ne .Active .Value}}<div class="form-text text-warning">Active: {{.Active}} — save to apply.</div>{{end}}
+          </div>
+        </div>
+        {{end}}
+      </section>
+    </div>
+    {{end}}
+  </div>
+  <div class="d-flex justify-content-end mt-3"><button class="btn btn-primary" type="submit">Save performance settings</button></div>
+</form>
+
 <section class="card section-gap" aria-labelledby="listeners-heading">
   <h2 id="listeners-heading">DNS listen addresses</h2>
   <details class="disclosure">

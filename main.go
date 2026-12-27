@@ -159,6 +159,7 @@ type forwardPolicy struct {
 }
 
 type Config struct {
+	performance                  *performanceSettings
 	compiledRouteTables          []int
 	compiledIPSetBases           []string
 	ListenAddrs                  []string
@@ -303,6 +304,7 @@ type RouteManager struct {
 }
 
 type App struct {
+	performance                                      *performanceRuntime
 	dnsMaxInflight                                   int64
 	forwardGate, routingGate                         *admissionGate
 	hedgeSlots                                       chan struct{}
@@ -481,6 +483,7 @@ type configSummaryView struct {
 }
 
 type pageData struct {
+	PerformanceGroups    []performanceGroupView
 	Title                string
 	Path                 string
 	Config               *Config
@@ -594,25 +597,8 @@ func main() {
 	dbPath := flag.String("db", "/var/lib/dns-route/config.db", "path to sqlite config db")
 	httpAddr := flag.String("http", "127.0.0.1:8080", "admin http listen addr")
 	policyPath := flag.String("policy-config", "", "optional JSON static routes and policy rules file")
-	cacheLimit := flag.Int("dns-cache-max-entries", defaultDNSCacheEntries, "maximum DNS cache entries")
-	cymruLimit := flag.Int("cymru-cache-max-entries", 65536, "maximum Cymru cache entries")
-	cymruWorkers := flag.Int("cymru-workers", 32, "maximum simultaneous Cymru lookups")
-	cymruTimeout := flag.Duration("cymru-timeout", 5*time.Second, "maximum shared Cymru lookup duration including queue wait")
-	routeWorkers := flag.Int("route-workers", 16, "maximum simultaneous route operations")
-	routeQueue := flag.Int("route-queue-size", 4096, "asynchronous route queue capacity")
-	upstreamTimeout := flag.Duration("upstream-timeout", 0, "total upstream failover budget (0 disables)")
-	dnsMaxInflight := flag.Int64("dns-max-inflight", 4096, "maximum active DNS handlers (0 unlimited)")
-	forwardLimit := flag.Int("dns-max-forward-inflight", 512, "maximum unique client DNS cache misses in flight (0 unlimited)")
-	routingLimit := flag.Int("dns-max-routing-inflight", 512, "maximum DNS handlers waiting for routing (0 unlimited)")
-	adaptive := flag.Bool("upstream-adaptive", false, "prefer low RTT upstreams within equal priority groups")
-	hedgeDelay := flag.Duration("upstream-hedge-delay", 0, "optional delay before racing another equal-priority upstream (0 disabled)")
-	hedgeLimit := flag.Int("upstream-hedge-max", 128, "global maximum concurrent upstream races")
-	routeResync := flag.Duration("route-resync-interval", 60*time.Second, "full kernel route snapshot interval with Netlink notifications (0 uses legacy 5s polling)")
-	pprofAddr := flag.String("pprof", "", "optional loopback profiling listener, e.g. 127.0.0.1:6060")
+	registerPerformanceFlags(flag.CommandLine)
 	flag.Parse()
-	if *cacheLimit <= 0 || *cymruLimit <= 0 || *cymruWorkers <= 0 || *routeWorkers <= 0 || *routeQueue <= 0 || *cymruTimeout <= 0 || *upstreamTimeout < 0 || *routeResync < 0 || *dnsMaxInflight < 0 || *forwardLimit < 0 || *routingLimit < 0 || *hedgeDelay < 0 || *hedgeLimit <= 0 {
-		log.Fatal("performance limits must be positive")
-	}
 
 	db, err := sql.Open("sqlite", sqliteDSN(*dbPath))
 	if err != nil {
@@ -629,21 +615,31 @@ func main() {
 		log.Fatalf("load config: %v", err)
 	}
 
+	performance, err := newPerformanceRuntime(cfg.performance, performanceFlagOverrides(flag.CommandLine))
+	if err != nil {
+		log.Fatalf("performance settings: %v", err)
+	}
+	for key, value := range performance.overrides {
+		log.Printf("PERFORMANCE CLI override %s=%s", key, value)
+	}
+	p := performance.active.Load()
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	appCtx, cancel := context.WithCancel(ctx)
 	app := &App{
-		dnsMaxInflight: *dnsMaxInflight,
-		forwardGate:    newAdmissionGate(*forwardLimit), routingGate: newAdmissionGate(*routingLimit), hedgeSlots: makeSlots(*hedgeLimit),
-		upstreamAdaptive: *adaptive, upstreamHedgeDelay: *hedgeDelay,
+		performance:    performance,
+		dnsMaxInflight: p.dnsMaxInflight,
+		forwardGate:    &admissionGate{}, routingGate: &admissionGate{}, hedgeSlots: makeSlots(p.hedgeMax),
+		upstreamAdaptive: p.adaptive, upstreamHedgeDelay: p.hedgeDelay,
 		db:                 db,
 		ctx:                appCtx,
 		cancel:             cancel,
-		dnsCacheLimit:      *cacheLimit,
-		cymruLimit:         *cymruLimit,
-		cymruWorkers:       *cymruWorkers,
-		cymruTimeout:       *cymruTimeout,
-		upstreamTimeout:    *upstreamTimeout,
+		dnsCacheLimit:      p.dnsCacheLimit,
+		cymruLimit:         p.cymruCacheLimit,
+		cymruWorkers:       p.cymruWorkers,
+		cymruTimeout:       p.cymruTimeout,
+		upstreamTimeout:    p.upstreamTimeout,
 		dohClient:          newDoHClient(),
 		upstreamCircuits:   make(map[string]*upstreamCircuit),
 		forwardPolicyStats: make(map[string]*forwardPolicyCounter),
@@ -652,8 +648,8 @@ func main() {
 		adminAddr:          *httpAddr,
 		startedAt:          time.Now(),
 	}
-	if *routeResync > 0 {
-		app.routeEvents = newRouteEvents(*routeResync)
+	if p.routeResync > 0 {
+		app.routeEvents = newRouteEvents(p.routeResync)
 	}
 	app.setConfig(cfg)
 	defer func() {
@@ -694,7 +690,7 @@ func main() {
 	app.ipsetMgr = NewIPSetManager()
 	app.ipsetMgr.batch = linuxIPSetBatch
 	app.syncUpstreamCircuits(cfg)
-	app.routeMgr, err = newRouteManager(app, *routeWorkers, *routeQueue)
+	app.routeMgr, err = newRouteManager(app, p.routeWorkers, p.routeQueue)
 	if err != nil {
 		log.Fatalf("create route manager: %v", err)
 	}
@@ -723,7 +719,7 @@ func main() {
 	if err := app.startHTTP(); err != nil {
 		log.Fatalf("start admin http: %v", err)
 	}
-	if err := app.startProfiling(*pprofAddr); err != nil {
+	if err := app.startProfiling(p.pprof); err != nil {
 		log.Fatalf("pprof: %v", err)
 	}
 	app.reconcileListeners(cfg)
@@ -1548,7 +1544,12 @@ func renderTemplateResponse(w http.ResponseWriter, status int, templateName stri
 
 func (a *App) validateTemplates() error {
 	cfg := a.getConfig()
+	groups, err := a.performanceView(nil)
+	if err != nil {
+		return err
+	}
 	adminData := pageData{
+		PerformanceGroups:    groups,
 		Title:                "Runtime",
 		Path:                 "/",
 		Config:               cfg,
@@ -1666,6 +1667,10 @@ func loadConfigFromQueryer(ctx context.Context, db sqlQueryer, dnsSnapshots []DN
 		},
 	}
 	settings, err := readSettingsFrom(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	cfg.performance, err = parsePerformanceSettings(settings)
 	if err != nil {
 		return nil, err
 	}
@@ -1791,6 +1796,9 @@ func initDB(db *sql.DB) error {
 		return err
 	}
 	if err := ensureDNSRecordSourceModeColumn(db); err != nil {
+		return err
+	}
+	if err := seedPerformanceSettings(db); err != nil {
 		return err
 	}
 	return initPolicyDB(db)
@@ -2458,7 +2466,11 @@ func (a *App) reloadConfig() error {
 	if err != nil {
 		return err
 	}
-	return a.activateReloadedConfig(a.context(), oldCfg, cfg)
+	if err := a.activateReloadedConfig(a.context(), oldCfg, cfg); err != nil {
+		return err
+	}
+	a.applyLivePerformance(cfg.performance)
+	return nil
 }
 
 func (a *App) applyConfigMutation(ctx context.Context, mutate func(*sql.Conn) error) (err error) {
@@ -2515,6 +2527,7 @@ func (a *App) applyConfigMutation(ctx context.Context, mutate func(*sql.Conn) er
 		return errors.Join(fmt.Errorf("commit sqlite config transaction: %w", err), restoreErr)
 	}
 	active = false
+	a.applyLivePerformance(cfg.performance)
 	return nil
 }
 
@@ -2539,6 +2552,7 @@ func (a *App) refreshExternalSources(ctx context.Context) error {
 	if err := a.activateReloadedConfig(ctx, oldCfg, cfg); err != nil {
 		return err
 	}
+	a.applyLivePerformance(cfg.performance)
 	log.Printf("external sources reloaded: dns_record_sources=%d special_domain_sources=%d", len(dnsSnapshots), len(specialSnapshots))
 	return nil
 }
@@ -2817,6 +2831,7 @@ func (a *App) startHTTP() error {
 	mux.HandleFunc("/stats", a.handleStatsRedirect)
 	mux.HandleFunc("/metrics", a.handleMetrics)
 	mux.HandleFunc("/settings/save", a.handleSettingsSave)
+	mux.HandleFunc("/settings/performance/save", a.handlePerformanceSave)
 	mux.HandleFunc("/listen/add", a.handleListenAdd)
 	mux.HandleFunc("/listen/delete", a.handleListenDelete)
 	mux.HandleFunc("/upstream/add", a.handleUpstreamAdd)
@@ -2925,7 +2940,15 @@ func (a *App) adminPageData(title, path string) (pageData, error) {
 		return pageData{}, err
 	}
 	cfg := a.getConfig()
+	var groups []performanceGroupView
+	if path == "/settings" {
+		groups, err = a.performanceView(settings)
+		if err != nil {
+			return pageData{}, err
+		}
+	}
 	return pageData{
+		PerformanceGroups:    groups,
 		Title:                title,
 		Path:                 path,
 		Config:               cfg,
@@ -3559,7 +3582,11 @@ func (a *App) handleDNS(w dns.ResponseWriter, req *dns.Msg) {
 		respondFORMERR(w, req)
 		return
 	}
-	if a.dnsMaxInflight > 0 && inflight > a.dnsMaxInflight {
+	limit := a.dnsMaxInflight
+	if p := a.livePerformance(); p != nil {
+		limit = p.dnsMaxInflight
+	}
+	if limit > 0 && inflight > limit {
 		a.rejectDNSOverload(w, req, &a.dnsOverloads)
 		return
 	}
@@ -3651,7 +3678,7 @@ func (a *App) replyWithRouting(w dns.ResponseWriter, req, resp *dns.Msg, name st
 		a.writeDNSResponse(w, req, resp)
 		return true
 	}
-	if !a.routingGate.acquire() {
+	if !a.acquireRoutingSlot() {
 		a.rejectDNSOverload(w, req, &a.routingOverloads)
 		return false
 	}
@@ -4397,9 +4424,13 @@ func (a *App) forwardDNSWithPolicyContext(ctx context.Context, req *dns.Msg, pol
 	}
 	start := time.Now()
 	defer a.upstreamDuration.since(start)
-	if a.upstreamTimeout > 0 {
+	timeout, adaptive, hedgeDelay := a.upstreamTimeout, a.upstreamAdaptive, a.upstreamHedgeDelay
+	if p := a.livePerformance(); p != nil {
+		timeout, adaptive, hedgeDelay = p.upstreamTimeout, p.adaptive, p.hedgeDelay
+	}
+	if timeout > 0 {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, a.upstreamTimeout)
+		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
 	a.recordForwardPolicy(policy.Key, "selected")
@@ -4414,7 +4445,7 @@ func (a *App) forwardDNSWithPolicyContext(ctx context.Context, req *dns.Msg, pol
 	var attemptErrors []string
 	var lastRetryableResponse *dns.Msg
 	attempted := 0
-	targets := a.orderUpstreamTargets(policy.Upstreams)
+	targets := a.orderUpstreamTargets(policy.Upstreams, adaptive)
 	for i := 0; i < len(targets); {
 		if ctx.Err() != nil {
 			attemptErrors = append(attemptErrors, ctx.Err().Error())
@@ -4422,8 +4453,8 @@ func (a *App) forwardDNSWithPolicyContext(ctx context.Context, req *dns.Msg, pol
 		}
 		// Race only standard queries and only within the same explicit priority.
 		// If the global race budget is full, fall back to normal sequential retry.
-		if a.upstreamHedgeDelay > 0 && a.hedgeSlots != nil && i+1 < len(targets) && targets[i].Priority == targets[i+1].Priority && shareableDNSRequest(req) && acquireSlot(a.hedgeSlots) {
-			outcomes, consumed := a.raceUpstreams(ctx, req, targets[i], targets[i+1])
+		if hedgeDelay > 0 && a.hedgeSlots != nil && i+1 < len(targets) && targets[i].Priority == targets[i+1].Priority && shareableDNSRequest(req) && acquireSlot(a.hedgeSlots) {
+			outcomes, consumed := a.raceUpstreamsWithDelay(ctx, req, targets[i], targets[i+1], hedgeDelay)
 			i += consumed
 			for _, r := range outcomes {
 				if r.attempted {

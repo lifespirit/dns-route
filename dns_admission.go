@@ -26,7 +26,14 @@ func (g *admissionGate) acquire() bool {
 	if g == nil {
 		return true
 	}
-	if g.active.Add(1) <= g.limit {
+	return g.acquireWithLimit(g.limit)
+}
+
+func (g *admissionGate) acquireWithLimit(limit int64) bool {
+	if g == nil {
+		return true
+	}
+	if n := g.active.Add(1); limit <= 0 || n <= limit {
 		return true
 	}
 	g.active.Add(-1)
@@ -63,7 +70,7 @@ func releaseSlot(slots chan struct{}) {
 func (a *App) forwardClientDNS(req *dns.Msg, policy forwardPolicy) (*dns.Msg, error) {
 	// Only a unique miss consumes a slot: equivalent singleflight waiters
 	// do not occupy additional upstream capacity.
-	if !a.forwardGate.acquire() {
+	if !a.acquireForwardSlot() {
 		atomic.AddUint64(&a.forwardOverloads, 1)
 		return nil, errDNSOverloaded
 	}
@@ -90,4 +97,17 @@ func hasRouteAnswer(qtype uint16, answers []dns.RR) bool {
 		}
 	}
 	return false
+}
+
+func (a *App) acquireForwardSlot() bool {
+	if p := a.livePerformance(); p != nil {
+		return a.forwardGate.acquireWithLimit(p.forwardLimit)
+	}
+	return a.forwardGate.acquire()
+}
+func (a *App) acquireRoutingSlot() bool {
+	if p := a.livePerformance(); p != nil {
+		return a.routingGate.acquireWithLimit(p.routingLimit)
+	}
+	return a.routingGate.acquire()
 }

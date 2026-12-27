@@ -78,6 +78,9 @@ func (a *App) resolveCymru(ctx context.Context, resolver PrefixResolver, addr ne
 		// The shared lookup has its own deadline; one canceled caller cannot cancel
 		// all other waiters. Queueing counts against the same budget.
 		budget := a.cymruTimeout
+		if p := a.livePerformance(); p != nil {
+			budget = p.cymruTimeout
+		}
 		if budget <= 0 {
 			budget = 5 * time.Second
 		}

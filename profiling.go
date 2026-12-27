@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -13,9 +12,8 @@ func (a *App) startProfiling(address string) error {
 	if address == "" {
 		return nil
 	}
-	host, _, err := net.SplitHostPort(address)
-	if err != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() {
-		return fmt.Errorf("pprof address must be an explicit loopback IP and port")
+	if err := validateProfilingAddress(address); err != nil {
+		return err
 	}
 	ln, err := net.Listen("tcp", address)
 	if err != nil {

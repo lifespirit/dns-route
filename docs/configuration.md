@@ -337,23 +337,25 @@ DNS routes use exclusive RouteAdd, preventing replacement of static policy or fo
 
 ## DNS performance
 
-| Flag | Default | Purpose |
-|---|---:|---|
-| `-dns-cache-max-entries` | `65536` | Maximum cached DNS responses |
-| `-cymru-cache-max-entries` | `65536` | Maximum exact-IP Cymru entries |
-| `-cymru-workers` | `32` | Concurrent Cymru lookups |
-| `-cymru-timeout` | `5s` | Shared lookup budget including queue wait |
-| `-route-workers` | `16` | Concurrent route operations |
-| `-route-queue-size` | `4096` | Asynchronous route queue capacity |
-| `-upstream-timeout` | `0` | Total failover budget (0 = no extra deadline) |
-| `-route-resync-interval` | `60s` | Full kernel snapshot interval with route notifications; 0 returns to five-second polling |
-| `-dns-max-inflight` | `4096` | Active DNS handlers; 0 unlimited |
-| `-dns-max-forward-inflight` | `512` | Unique client upstream misses; 0 unlimited |
-| `-dns-max-routing-inflight` | `512` | Special-domain handlers waiting for routing; 0 unlimited |
-| `-upstream-adaptive` | `false` | Prefer low RTT within an equal-priority group |
-| `-upstream-hedge-delay` | `0` | Delay before racing an equal-priority backup; 0 disables |
-| `-upstream-hedge-max` | `128` | Global cap on active upstream races including canceled losers |
-| `-pprof` | `disabled` | Optional profiling; e.g. 127.0.0.1:6060 |
+All 15 options are available under **Settings → Performance** and stored in the SQLite `settings` table. Upgrading an existing database inserts missing keys only, preserving existing values and the original defaults. Saving does not recreate DNS listeners, caches, routes or IPSet. Live settings apply to new operations; existing operations keep their deadlines. Lowering admission limits does not cancel in-flight requests. Cache/worker/queue sizes, route resync and profiling require a daemon restart. The UI shows effective values when they differ from saved values. Explicit CLI options override SQLite (including `false` and `0`); remove them from ExecStart to manage them via the UI. `-db`, `-http` and `-policy-config` remain bootstrap flags.
+
+| Flag | Default | Purpose | SQLite key | Applies |
+|---|---:|---|---|---|
+| `-dns-cache-max-entries` | `65536` | Maximum cached DNS responses | `dns_cache_max_entries` | Restart |
+| `-cymru-cache-max-entries` | `65536` | Maximum exact-IP Cymru entries | `cymru_cache_max_entries` | Restart |
+| `-cymru-workers` | `32` | Concurrent Cymru lookups | `cymru_workers` | Restart |
+| `-cymru-timeout` | `5s` | Shared lookup budget including queue wait | `cymru_timeout` | Live |
+| `-route-workers` | `16` | Concurrent route operations | `route_workers` | Restart |
+| `-route-queue-size` | `4096` | Asynchronous route queue capacity | `route_queue_size` | Restart |
+| `-upstream-timeout` | `0` | Total failover budget (0 = no extra deadline) | `upstream_timeout` | Live |
+| `-route-resync-interval` | `60s` | Full kernel snapshot interval with route notifications; 0 returns to five-second polling | `route_resync_interval` | Restart |
+| `-dns-max-inflight` | `4096` | Active DNS handlers; 0 unlimited | `dns_max_inflight` | Live |
+| `-dns-max-forward-inflight` | `512` | Unique client upstream misses; 0 unlimited | `dns_max_forward_inflight` | Live |
+| `-dns-max-routing-inflight` | `512` | Special-domain handlers waiting for routing; 0 unlimited | `dns_max_routing_inflight` | Live |
+| `-upstream-adaptive` | `false` | Prefer low RTT within an equal-priority group | `upstream_adaptive` | Live |
+| `-upstream-hedge-delay` | `0` | Delay before racing an equal-priority backup; 0 disables | `upstream_hedge_delay` | Live |
+| `-upstream-hedge-max` | `128` | Global cap on active upstream races including canceled losers | `upstream_hedge_max` | Restart |
+| `-pprof` | `disabled` | Optional profiling; e.g. 127.0.0.1:6060 | `pprof` | Restart |
 
 Ordinary DNS requests do not wait for the routing reconciliation lock. Identical standard DNS requests and Cymru lookups are coalesced; client-specific EDNS and TSIG requests are not shared. TCP/DoT reuse connections; UDP retains a fresh random source port for each request. Negative responses are cached according to SOA TTL. Cymru successes expire after 30 minutes, temporary fallbacks after 30 seconds. Kernel route changes trigger a debounced (250 ms) refresh of affected tables. A complete snapshot is taken every 60 seconds by default; if notifications fail, five-second polling is restored. IPSet members are still checked every five seconds. New `dns_route_*_duration_seconds` histograms expose latency, with additional cache, coalescing and connection-reuse counters.
 
