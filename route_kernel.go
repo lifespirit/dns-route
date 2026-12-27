@@ -20,6 +20,7 @@ const dnsRouteProtocol netlink.RouteProtocol = 197
 type kernelRouteOperations struct {
 	listRoutes   func(table int) ([]netlink.Route, error)
 	replaceRoute func(cfg *Config, prefix netip.Prefix) error
+	deleteRoute func(*netlink.Route) error
 }
 
 type KernelRouteBackend struct {
@@ -29,6 +30,7 @@ type KernelRouteBackend struct {
 
 	snapshotMu sync.RWMutex
 	snapshot   []netip.Prefix
+	managedSnapshot []netip.Prefix // only routes installed by dns-route (protocol 197)
 	extra map[int]*KernelRouteBackend
 	dnsOnly bool // extra tables may contain unrelated routes; only mirror DNS-owned entries
 }
@@ -46,6 +48,7 @@ func NewKernelRouteBackendForConfig(app *App, cfg *Config) *KernelRouteBackend {
 	backend.ops = kernelRouteOperations{
 		listRoutes:   listKernelRoutes,
 		replaceRoute: replaceKernelRoute,
+		deleteRoute: netlink.RouteDel,
 	}
 	if cfg != nil {
 		for _, table := range cfg.routeTables() {
@@ -109,6 +112,7 @@ func (b *KernelRouteBackend) Reload(ctx context.Context) error {
 		return fmt.Errorf("route list filtered: %w", err)
 	}
 	prefixes := make([]netip.Prefix, 0, len(routes))
+	var managed []netip.Prefix
 	for _, route := range routes {
 		if route.Dst == nil || route.Protocol == policyRouteProtocol || (b.dnsOnly && route.Protocol != dnsRouteProtocol) {
 			continue
@@ -119,10 +123,14 @@ func (b *KernelRouteBackend) Reload(ctx context.Context) error {
 			continue
 		}
 		prefixes = append(prefixes, prefix.Masked())
+		if route.Protocol == dnsRouteProtocol && prefix.Bits() > 0 {
+			managed = append(managed, prefix.Masked())
+		}
 	}
 
 	b.snapshotMu.Lock()
 	b.snapshot = prefixes
+	b.managedSnapshot = managed
 	b.snapshotMu.Unlock()
 	for _, child := range b.extra {
 		if err := child.Reload(ctx); err != nil { return err }
@@ -188,6 +196,46 @@ func (b *KernelRouteBackend) hasExactPrefix(prefix netip.Prefix) bool {
 	return false
 }
 
+// ManagedPrefixes is used only for the route-over-ipset policy. Unlike the
+// legacy coverage snapshot, it excludes unrelated routes in the default table.
+func (b *KernelRouteBackend) ManagedPrefixes() []netip.Prefix {
+	b.snapshotMu.RLock()
+	prefixes := append([]netip.Prefix(nil), b.managedSnapshot...)
+	b.snapshotMu.RUnlock()
+	for _, child := range b.extra {
+		prefixes = append(prefixes, child.ManagedPrefixes()...)
+	}
+	return prefixes
+}
+
+func (b *KernelRouteBackend) ManagedRouteIntents() []RouteIntent {
+	b.snapshotMu.RLock()
+	routes := make([]RouteIntent,0,len(b.managedSnapshot))
+	for _,p:=range b.managedSnapshot {
+		routes=append(routes,RouteIntent{IP:p.Addr(),Prefix:p,ResolvedBy:PrefixSourceKernel,Table:effectiveRouteTable(b.cfg.RouteTable)})
+	}
+	b.snapshotMu.RUnlock()
+	for _,child:=range b.extra { routes=append(routes,child.ManagedRouteIntents()...) }
+	return routes
+}
+
+// Delete only the exact live DNS-owned route; never delete a foreign route
+// that happens to have the same destination.
+func (b *KernelRouteBackend) DeleteManaged(ctx context.Context,intent RouteIntent) error {
+	if err:=ctx.Err();err!=nil{return err}
+	ops:=b.ops
+	if child:=b.extra[intent.Table];child!=nil{ops=child.ops}
+	if ops.deleteRoute==nil{return fmt.Errorf("kernel route deletion is not configured")}
+	routes,err:=ops.listRoutes(intent.Table);if err!=nil{return err}
+	for _,route:=range routes {
+		if route.Protocol!=dnsRouteProtocol||route.Dst==nil{continue}
+		p,err:=netip.ParsePrefix(route.Dst.String())
+		if err!=nil||p.Masked()!=intent.Prefix.Masked(){continue}
+		if err:=ops.deleteRoute(&route);err!=nil{return fmt.Errorf("delete DNS route %s from table %d: %w",p,intent.Table,err)}
+	}
+	return nil
+}
+
 func (b *KernelRouteBackend) addPrefixToSnapshot(prefix netip.Prefix) {
 	if !prefix.IsValid() {
 		return
@@ -196,6 +244,9 @@ func (b *KernelRouteBackend) addPrefixToSnapshot(prefix netip.Prefix) {
 
 	b.snapshotMu.Lock()
 	defer b.snapshotMu.Unlock()
+	if prefix.Bits() > 0 {
+		b.managedSnapshot = append(b.managedSnapshot, prefix)
+	}
 	for _, existing := range b.snapshot {
 		if existing == prefix {
 			return
