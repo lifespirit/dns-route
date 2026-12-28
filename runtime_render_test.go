@@ -168,7 +168,6 @@ func TestStatsSnapshotUsesSharedConfigurationSummary(t *testing.T) {
 		ctx:                ctx,
 		cancel:             cancel,
 		cfg:                cfg,
-		cache:              make(map[string]cacheEntry),
 		servers:            make(map[string]*managedListener),
 		pendingListeners:   make(map[string]*pendingListener),
 		upstreamCircuits:   make(map[string]*upstreamCircuit),

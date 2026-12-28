@@ -32,6 +32,7 @@
         <div class="field-row"><label for="route-ipv4" class="form-label">IPv4 routes</label><div class="field-control form-check"><input type="hidden" name="route_ipv4" value="0"><input class="form-check-input" id="route-ipv4" type="checkbox" name="route_ipv4" value="1" {{if .Config.RouteIPv4}}checked{{end}}><label class="form-check-label" for="route-ipv4">Program routes or IPSet entries from A records</label></div></div>
         <div class="field-row"><label for="route-ipv6" class="form-label">IPv6 routes</label><div class="field-control form-check"><input type="hidden" name="route_ipv6" value="0"><input class="form-check-input" id="route-ipv6" type="checkbox" name="route_ipv6" value="1" {{if .Config.RouteIPv6}}checked{{end}}><label class="form-check-label" for="route-ipv6">Program routes or IPSet entries from AAAA records</label></div></div>
         <div class="field-row"><label for="lookup-cidr" class="form-label">Prefix lookup</label><div class="field-control form-check"><input type="hidden" name="lookup_cidr" value="0"><input class="form-check-input" id="lookup-cidr" type="checkbox" name="lookup_cidr" value="1" {{if .Config.LookupCIDR}}checked{{end}}><label class="form-check-label" for="lookup-cidr">Team Cymru BGP prefix lookup</label></div></div>
+        <div class="field-row"><label for="ipset-lookup-cidr" class="form-label">IPSet prefix lookup</label><div class="field-control form-check"><input type="hidden" name="ipset_lookup_cidr" value="0"><input class="form-check-input" id="ipset-lookup-cidr" type="checkbox" name="ipset_lookup_cidr" value="1" {{if .Config.IPSetLookupCIDR}}checked{{end}}><label class="form-check-label" for="ipset-lookup-cidr">Team Cymru BGP prefix lookup (hash:net)</label></div></div>
         <div class="field-row"><label for="reply-before-route" class="form-label">Reply before route</label><div class="field-control form-check"><input type="hidden" name="reply_before_route" value="0"><input class="form-check-input" id="reply-before-route" type="checkbox" name="reply_before_route" value="1" {{if .Config.ReplyBeforeRoute}}checked{{end}}><label class="form-check-label" for="reply-before-route">Install routes asynchronously</label><div class="form-text">Enabled: answer immediately, then reset conntrack only if a route was installed. Disabled: wait for route installation; return SERVFAIL on failure.</div></div></div>
       </section>
     </div>
@@ -57,6 +58,45 @@
     </div>
   </div>
   <div class="d-flex justify-content-end mt-3"><button class="btn btn-primary" type="submit">Save settings</button></div>
+</form>
+
+<form method="post" action="/settings/performance/save" id="performance" class="section-gap">
+  <div class="section-title-row">
+    <h2 class="h4 mb-0">Performance</h2>
+    <button class="btn btn-primary" type="submit">Save performance settings</button>
+  </div>
+  <p class="form-text">Live settings apply to new work immediately. Restart settings take effect after restarting dns-route. Explicit command-line options override saved values.</p>
+  <div class="row g-3 settings-grid">
+    {{range .PerformanceGroups}}
+    <div class="col-xl-6">
+      <section class="card">
+        <h3>{{.Name}}</h3>
+        {{range .Fields}}
+        <div class="field-row">
+          <label for="perf-{{.Key}}" class="form-label">{{.Label}}</label>
+          <div class="field-control">
+            {{if eq .Kind "bool"}}
+            <select class="form-select" id="perf-{{.Key}}" name="{{.Key}}">
+              <option value="false" {{if eq .Value "false"}}selected{{end}}>Disabled</option>
+              <option value="true" {{if eq .Value "true"}}selected{{end}}>Enabled</option>
+            </select>
+            {{else if or (eq .Kind "int") (eq .Kind "int64")}}
+            <input class="form-control" id="perf-{{.Key}}" type="number" min="{{.Min}}" step="1" name="{{.Key}}" value="{{.Value}}" required>
+            {{else}}
+            <input class="form-control" id="perf-{{.Key}}" type="text" name="{{.Key}}" value="{{.Value}}" {{if eq .Kind "duration"}}required{{end}}>
+            {{end}}
+            <div class="form-text">{{.Help}} {{if .Live}}Live.{{else}}Restart required.{{end}}</div>
+            {{if .Overridden}}<div class="form-text text-warning">CLI override — active: {{if .Active}}{{.Active}}{{else}}disabled{{end}}</div>
+            {{else if .Pending}}<div class="form-text text-warning">Pending restart — active: {{if .Active}}{{.Active}}{{else}}disabled{{end}}</div>
+            {{else if ne .Active .Value}}<div class="form-text text-warning">Active: {{.Active}} — save to apply.</div>{{end}}
+          </div>
+        </div>
+        {{end}}
+      </section>
+    </div>
+    {{end}}
+  </div>
+  <div class="d-flex justify-content-end mt-3"><button class="btn btn-primary" type="submit">Save performance settings</button></div>
 </form>
 
 <section class="card section-gap" aria-labelledby="listeners-heading">

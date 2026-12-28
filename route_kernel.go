@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/vishvananda/netlink"
 )
@@ -20,17 +21,24 @@ const dnsRouteProtocol netlink.RouteProtocol = 197
 type kernelRouteOperations struct {
 	listRoutes   func(table int) ([]netlink.Route, error)
 	replaceRoute func(cfg *Config, prefix netip.Prefix) error
+	deleteRoute  func(*netlink.Route) error
 }
 
 type KernelRouteBackend struct {
-	app *App
-	cfg *Config
-	ops kernelRouteOperations
+	lastEventVersion uint64 // protected by updateMu
+	app              *App
+	cfg              *Config
+	ops              kernelRouteOperations
 
-	snapshotMu sync.RWMutex
-	snapshot   []netip.Prefix
-	extra map[int]*KernelRouteBackend
-	dnsOnly bool // extra tables may contain unrelated routes; only mirror DNS-owned entries
+	updateMu        sync.Mutex // serialize each table live precheck and mutation
+	lastReload      time.Time  // protected by updateMu
+	snapshotMu      sync.RWMutex
+	snapshotIndex   prefixIndex
+	managedIndex    prefixIndex
+	snapshot        []netip.Prefix
+	managedSnapshot []netip.Prefix // only routes installed by dns-route (protocol 197)
+	extra           map[int]*KernelRouteBackend
+	dnsOnly         bool // extra tables may contain unrelated routes; only mirror DNS-owned entries
 }
 
 func NewKernelRouteBackend(app *App) *KernelRouteBackend {
@@ -46,13 +54,18 @@ func NewKernelRouteBackendForConfig(app *App, cfg *Config) *KernelRouteBackend {
 	backend.ops = kernelRouteOperations{
 		listRoutes:   listKernelRoutes,
 		replaceRoute: replaceKernelRoute,
+		deleteRoute:  netlink.RouteDel,
 	}
 	if cfg != nil {
 		for _, table := range cfg.routeTables() {
-			if table == effectiveRouteTable(cfg.RouteTable) { continue }
+			if table == effectiveRouteTable(cfg.RouteTable) {
+				continue
+			}
 			childCfg := *cfg
 			childCfg.RouteTable = table
-			if backend.extra == nil { backend.extra = make(map[int]*KernelRouteBackend) }
+			if backend.extra == nil {
+				backend.extra = make(map[int]*KernelRouteBackend)
+			}
 			backend.extra[table] = &KernelRouteBackend{app: app, cfg: &childCfg, ops: backend.ops, dnsOnly: true}
 		}
 	}
@@ -67,7 +80,9 @@ func (b *KernelRouteBackend) SnapshotSize() int {
 	b.snapshotMu.RLock()
 	defer b.snapshotMu.RUnlock()
 	total := len(b.snapshot)
-	for _, child := range b.extra { total += child.SnapshotSize() }
+	for _, child := range b.extra {
+		total += child.SnapshotSize()
+	}
 	return total
 }
 
@@ -84,11 +99,27 @@ func (b *KernelRouteBackend) SnapshotRoutes() []RouteIntent {
 			ResolvedBy: PrefixSourceKernel,
 		})
 	}
-	for _, child := range b.extra { routes = append(routes, child.SnapshotRoutes()...) }
+	for _, child := range b.extra {
+		routes = append(routes, child.SnapshotRoutes()...)
+	}
 	return routes
 }
 
 func (b *KernelRouteBackend) Reload(ctx context.Context) error {
+	b.updateMu.Lock()
+	err := b.reloadSelf(ctx)
+	b.updateMu.Unlock()
+	if err != nil {
+		return err
+	}
+	for _, child := range b.extra {
+		if err := child.Reload(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func (b *KernelRouteBackend) reloadSelf(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -104,11 +135,16 @@ func (b *KernelRouteBackend) Reload(ctx context.Context) error {
 		return fmt.Errorf("kernel route config is nil")
 	}
 	table := effectiveRouteTable(cfg.RouteTable)
+	var eventVersion uint64
+	if r := b.app.routeEvents; r != nil {
+		eventVersion = r.tableVersion(table)
+	}
 	routes, err := b.ops.listRoutes(table)
 	if err != nil {
 		return fmt.Errorf("route list filtered: %w", err)
 	}
 	prefixes := make([]netip.Prefix, 0, len(routes))
+	var managed []netip.Prefix
 	for _, route := range routes {
 		if route.Dst == nil || route.Protocol == policyRouteProtocol || (b.dnsOnly && route.Protocol != dnsRouteProtocol) {
 			continue
@@ -119,20 +155,27 @@ func (b *KernelRouteBackend) Reload(ctx context.Context) error {
 			continue
 		}
 		prefixes = append(prefixes, prefix.Masked())
+		if route.Protocol == dnsRouteProtocol && prefix.Bits() > 0 {
+			managed = append(managed, prefix.Masked())
+		}
 	}
 
 	b.snapshotMu.Lock()
 	b.snapshot = prefixes
+	b.managedSnapshot = managed
+	b.snapshotIndex = indexPrefixes(prefixes)
+	b.managedIndex = indexPrefixes(managed)
 	b.snapshotMu.Unlock()
-	for _, child := range b.extra {
-		if err := child.Reload(ctx); err != nil { return err }
-	}
+	b.lastReload = time.Now()
+	b.lastEventVersion = eventVersion
 	return nil
 }
 
 // The route manager must ask about the selected table, not a union of tables.
 func (b *KernelRouteBackend) CoversAddressInTable(addr netip.Addr, table int) bool {
-	if table == 0 || table == effectiveRouteTable(b.cfg.RouteTable) { return b.CoversAddress(addr) }
+	if table == 0 || table == effectiveRouteTable(b.cfg.RouteTable) {
+		return b.CoversAddress(addr)
+	}
 	child := b.extra[table]
 	return child != nil && child.CoversAddress(addr)
 }
@@ -142,50 +185,124 @@ func (b *KernelRouteBackend) CoversAddress(addr netip.Addr) bool {
 	if !addr.IsValid() {
 		return false
 	}
-
-	b.snapshotMu.RLock()
-	defer b.snapshotMu.RUnlock()
-	for _, prefix := range b.snapshot {
-		if prefix.Addr().Is4() != addr.Is4() {
-			continue
-		}
-		if prefix.Contains(addr) {
-			return true
-		}
-	}
-	return false
+	return b.coversPrefix(netip.PrefixFrom(addr, addr.BitLen()))
 }
-
 func (b *KernelRouteBackend) coversPrefix(prefix netip.Prefix) bool {
 	if !prefix.IsValid() {
 		return false
 	}
-	prefix = prefix.Masked()
-
 	b.snapshotMu.RLock()
 	defer b.snapshotMu.RUnlock()
-	for _, existing := range b.snapshot {
-		if prefixCovers(existing, prefix) {
-			return true
-		}
-	}
-	return false
+	return b.snapshotIndex.covers(prefix)
 }
-
 func (b *KernelRouteBackend) hasExactPrefix(prefix netip.Prefix) bool {
 	if !prefix.IsValid() {
 		return false
 	}
-	prefix = prefix.Masked()
-
 	b.snapshotMu.RLock()
 	defer b.snapshotMu.RUnlock()
-	for _, existing := range b.snapshot {
-		if existing.Masked() == prefix {
-			return true
+	_, ok := b.snapshotIndex[prefix.Masked()]
+	return ok
+}
+func (b *KernelRouteBackend) tableBackend(table int) *KernelRouteBackend {
+	if table == 0 || table == effectiveRouteTable(b.cfg.RouteTable) {
+		return b
+	}
+	return b.extra[table]
+}
+func (b *KernelRouteBackend) managedCovering(addr netip.Addr, table int) []netip.Prefix {
+	child := b.tableBackend(table)
+	if child == nil {
+		return nil
+	}
+	child.snapshotMu.RLock()
+	defer child.snapshotMu.RUnlock()
+	return child.managedIndex.covering(addr)
+}
+func (b *KernelRouteBackend) hasManaged(prefix netip.Prefix, table int) bool {
+	child := b.tableBackend(table)
+	if child == nil {
+		return false
+	}
+	child.snapshotMu.RLock()
+	defer child.snapshotMu.RUnlock()
+	_, ok := child.managedIndex[prefix.Masked()]
+	return ok
+}
+
+// ManagedPrefixes is used only for the route-over-ipset policy. Unlike the
+// legacy coverage snapshot, it excludes unrelated routes in the default table.
+func (b *KernelRouteBackend) ManagedPrefixes() []netip.Prefix {
+	b.snapshotMu.RLock()
+	prefixes := append([]netip.Prefix(nil), b.managedSnapshot...)
+	b.snapshotMu.RUnlock()
+	for _, child := range b.extra {
+		prefixes = append(prefixes, child.ManagedPrefixes()...)
+	}
+	return prefixes
+}
+
+func (b *KernelRouteBackend) ManagedRouteIntents() []RouteIntent {
+	b.snapshotMu.RLock()
+	routes := make([]RouteIntent, 0, len(b.managedSnapshot))
+	for _, p := range b.managedSnapshot {
+		routes = append(routes, RouteIntent{IP: p.Addr(), Prefix: p, ResolvedBy: PrefixSourceKernel, Table: effectiveRouteTable(b.cfg.RouteTable)})
+	}
+	b.snapshotMu.RUnlock()
+	for _, child := range b.extra {
+		routes = append(routes, child.ManagedRouteIntents()...)
+	}
+	return routes
+}
+
+// Delete only the exact live DNS-owned route; never delete a foreign route
+// that happens to have the same destination.
+func (b *KernelRouteBackend) DeleteManaged(ctx context.Context, intent RouteIntent) error {
+	return b.DeleteManagedBatch(ctx, []RouteIntent{intent})
+}
+func (b *KernelRouteBackend) DeleteManagedBatch(ctx context.Context, intents []RouteIntent) error {
+	byTable := make(map[int]prefixIndex)
+	for _, intent := range intents {
+		if byTable[intent.Table] == nil {
+			byTable[intent.Table] = make(prefixIndex)
+		}
+		byTable[intent.Table][intent.Prefix.Masked()] = struct{}{}
+	}
+	for table, prefixes := range byTable {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		ops := b.ops
+		if child := b.extra[table]; child != nil {
+			ops = child.ops
+		}
+		if ops.deleteRoute == nil {
+			return fmt.Errorf("kernel route deletion is not configured")
+		}
+		routes, err := ops.listRoutes(table)
+		if err != nil {
+			return err
+		}
+		for _, route := range routes {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if route.Protocol != dnsRouteProtocol || route.Dst == nil {
+				continue
+			}
+			p, err := netip.ParsePrefix(route.Dst.String())
+			if err != nil {
+				continue
+			}
+			if _, ok := prefixes[p.Masked()]; !ok {
+				continue
+			}
+			if err := ops.deleteRoute(&route); err != nil {
+				return fmt.Errorf("delete DNS route %s from table %d: %w", p, table, err)
+			}
 		}
 	}
-	return false
+	return nil
 }
 
 func (b *KernelRouteBackend) addPrefixToSnapshot(prefix netip.Prefix) {
@@ -196,12 +313,22 @@ func (b *KernelRouteBackend) addPrefixToSnapshot(prefix netip.Prefix) {
 
 	b.snapshotMu.Lock()
 	defer b.snapshotMu.Unlock()
-	for _, existing := range b.snapshot {
-		if existing == prefix {
-			return
+	if b.snapshotIndex == nil {
+		b.snapshotIndex = indexPrefixes(b.snapshot)
+	}
+	if b.managedIndex == nil {
+		b.managedIndex = indexPrefixes(b.managedSnapshot)
+	}
+	if prefix.Bits() > 0 {
+		if _, ok := b.managedIndex[prefix]; !ok {
+			b.managedIndex[prefix] = struct{}{}
+			b.managedSnapshot = append(b.managedSnapshot, prefix)
 		}
 	}
-	b.snapshot = append(b.snapshot, prefix)
+	if _, ok := b.snapshotIndex[prefix]; !ok {
+		b.snapshotIndex[prefix] = struct{}{}
+		b.snapshot = append(b.snapshot, prefix)
+	}
 }
 
 func (b *KernelRouteBackend) Ensure(ctx context.Context, route RouteIntent) (ApplyResult, error) {
@@ -228,9 +355,13 @@ func (b *KernelRouteBackend) ensure(ctx context.Context, route RouteIntent, exac
 
 	if route.Table != 0 && route.Table != effectiveRouteTable(b.cfg.RouteTable) {
 		child := b.extra[route.Table]
-		if child == nil { return ApplyResult{}, fmt.Errorf("route table %d is not configured", route.Table) }
+		if child == nil {
+			return ApplyResult{}, fmt.Errorf("route table %d is not configured", route.Table)
+		}
 		return child.ensure(ctx, route, exact)
 	}
+	b.updateMu.Lock()
+	defer b.updateMu.Unlock()
 	route, err := validateRouteIntent(route)
 	if err != nil {
 		return ApplyResult{}, err
@@ -248,7 +379,10 @@ func (b *KernelRouteBackend) ensure(ctx context.Context, route RouteIntent, exac
 	// required prefix is already present, no routing change is required and
 	// existing conntrack state must be left untouched.
 	routeAbsentConfirmed := false
-	if reloadErr := b.Reload(ctx); reloadErr != nil {
+	if events := b.app.routeEvents; events != nil && events.trusted(b) {
+		events.skippedPrechecks.Add(1)
+		routeAbsentConfirmed = true
+	} else if reloadErr := b.reloadSelf(ctx); reloadErr != nil {
 		// Continue trying to install the route, but suppress conntrack reset:
 		// without a successful live precheck we cannot prove that the route did
 		// not already exist.
@@ -262,7 +396,7 @@ func (b *KernelRouteBackend) ensure(ctx context.Context, route RouteIntent, exac
 	cfg := b.cfg
 	if err := b.ops.replaceRoute(cfg, route.Prefix); err != nil {
 		atomic.AddUint64(&b.app.routeAddErrors, 1)
-		reloadErr := b.Reload(ctx)
+		reloadErr := b.reloadSelf(ctx)
 		recovered := reloadErr == nil && present(route.Prefix)
 		b.app.recordRouteAddErrorForConfig(b.cfg, route.IP.String(), route.Prefix.String(), err, reloadErr, recovered)
 		if recovered {

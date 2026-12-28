@@ -25,35 +25,37 @@ const policyRouteProtocol netlink.RouteProtocol = 196
 
 type policyConfig struct {
 	Routes []policyStaticRoute `json:"routes"`
-	Rules []policyRule `json:"rules"`
+	Rules  []policyRule        `json:"rules"`
 }
 
 type policyStaticRoute struct {
 	Destination string `json:"destination"`
-	Table int `json:"table"`
-	Device string `json:"device"`
-	Gateway string `json:"gateway,omitempty"`
-	Source string `json:"source,omitempty"`
-	Metric int `json:"metric,omitempty"`
-	Scope string `json:"scope,omitempty"`
-	AnnounceBGP bool `json:"announce_bgp,omitempty"`
+	Table       int    `json:"table"`
+	Device      string `json:"device"`
+	Gateway     string `json:"gateway,omitempty"`
+	Source      string `json:"source,omitempty"`
+	Metric      int    `json:"metric,omitempty"`
+	Scope       string `json:"scope,omitempty"`
+	AnnounceBGP bool   `json:"announce_bgp,omitempty"`
 }
 
 type policyRule struct {
-	Family int `json:"family"`
-	Priority int `json:"priority"`
-	Table int `json:"table"`
-	Source string `json:"source,omitempty"`
-	Destination string `json:"destination,omitempty"`
-	Mark *uint32 `json:"mark,omitempty"`
-	Mask *uint32 `json:"mask,omitempty"`
-	IIF string `json:"iif,omitempty"`
-	OIF string `json:"oif,omitempty"`
+	Family      int     `json:"family"`
+	Priority    int     `json:"priority"`
+	Table       int     `json:"table"`
+	Source      string  `json:"source,omitempty"`
+	Destination string  `json:"destination,omitempty"`
+	Mark        *uint32 `json:"mark,omitempty"`
+	Mask        *uint32 `json:"mask,omitempty"`
+	IIF         string  `json:"iif,omitempty"`
+	OIF         string  `json:"oif,omitempty"`
 }
 
 func loadPolicyConfig(path string) (policyConfig, error) {
 	f, err := os.Open(path)
-	if err != nil { return policyConfig{}, err }
+	if err != nil {
+		return policyConfig{}, err
+	}
 	defer f.Close()
 	return decodePolicyConfig(f)
 }
@@ -62,23 +64,35 @@ func decodePolicyConfig(r io.Reader) (policyConfig, error) {
 	var cfg policyConfig
 	d := json.NewDecoder(r)
 	d.DisallowUnknownFields()
-	if err := d.Decode(&cfg); err != nil { return cfg, err }
+	if err := d.Decode(&cfg); err != nil {
+		return cfg, err
+	}
 	var extra any
-	if err := d.Decode(&extra); err != io.EOF { return cfg, fmt.Errorf("expected exactly one JSON object") }
+	if err := d.Decode(&extra); err != io.EOF {
+		return cfg, fmt.Errorf("expected exactly one JSON object")
+	}
 	routeKeys := map[string]bool{}
 	for i, spec := range cfg.Routes {
 		route, err := spec.netlinkRoute()
-		if err != nil { return cfg, fmt.Errorf("routes[%d]: %w", i, err) }
+		if err != nil {
+			return cfg, fmt.Errorf("routes[%d]: %w", i, err)
+		}
 		key := fmt.Sprintf("%d/%s/%d", route.Table, route.Dst, route.Priority)
-		if routeKeys[key] { return cfg, fmt.Errorf("duplicate route %s", key) }
+		if routeKeys[key] {
+			return cfg, fmt.Errorf("duplicate route %s", key)
+		}
 		routeKeys[key] = true
 	}
 	ruleKeys := map[string]bool{}
 	for i, spec := range cfg.Rules {
 		_, err := spec.netlinkRule()
-		if err != nil { return cfg, fmt.Errorf("rules[%d]: %w", i, err) }
+		if err != nil {
+			return cfg, fmt.Errorf("rules[%d]: %w", i, err)
+		}
 		key := fmt.Sprintf("%d/%d", spec.Family, spec.Priority)
-		if ruleKeys[key] { return cfg, fmt.Errorf("duplicate rule priority %s", key) }
+		if ruleKeys[key] {
+			return cfg, fmt.Errorf("duplicate rule priority %s", key)
+		}
 		ruleKeys[key] = true
 	}
 	return cfg, nil
@@ -89,23 +103,37 @@ func policyTableValid(t int) bool {
 }
 
 func policyFamily(ip net.IP) int {
-	if ip.To4() != nil { return netlink.FAMILY_V4 }
+	if ip.To4() != nil {
+		return netlink.FAMILY_V4
+	}
 	return netlink.FAMILY_V6
 }
 
 func policyCIDR(s string, family int) (*net.IPNet, error) {
-	if s == "" { return nil, nil }
+	if s == "" {
+		return nil, nil
+	}
 	_, n, err := net.ParseCIDR(s)
-	if err != nil { return nil, err }
-	if family != 0 && family != policyFamily(n.IP) { return nil, fmt.Errorf("CIDR %q has wrong family", s) }
+	if err != nil {
+		return nil, err
+	}
+	if family != 0 && family != policyFamily(n.IP) {
+		return nil, fmt.Errorf("CIDR %q has wrong family", s)
+	}
 	return n, nil
 }
 
 func policyIP(s string, family int) (net.IP, error) {
-	if s == "" { return nil, nil }
+	if s == "" {
+		return nil, nil
+	}
 	ip := net.ParseIP(s)
-	if ip == nil || policyFamily(ip) != family { return nil, fmt.Errorf("invalid IP %q for family %d", s, family) }
-	if family == netlink.FAMILY_V4 { return ip.To4(), nil }
+	if ip == nil || policyFamily(ip) != family {
+		return nil, fmt.Errorf("invalid IP %q for family %d", s, family)
+	}
+	if family == netlink.FAMILY_V4 {
+		return ip.To4(), nil
+	}
 	return ip.To16(), nil
 }
 
@@ -115,25 +143,39 @@ func (s policyStaticRoute) netlinkRoute() (netlink.Route, error) {
 		return r, fmt.Errorf("explicit device, valid table and nonnegative metric required")
 	}
 	dst, err := policyCIDR(s.Destination, 0)
-	if err != nil || dst == nil { return r, fmt.Errorf("destination must be a CIDR: %q", s.Destination) }
+	if err != nil || dst == nil {
+		return r, fmt.Errorf("destination must be a CIDR: %q", s.Destination)
+	}
 	family := policyFamily(dst.IP)
 	gw, err := policyIP(s.Gateway, family)
-	if err != nil { return r, err }
+	if err != nil {
+		return r, err
+	}
 	src, err := policyIP(s.Source, family)
-	if err != nil { return r, err }
+	if err != nil {
+		return r, err
+	}
 	scope := netlink.SCOPE_UNIVERSE
 	switch s.Scope {
 	case "", "global":
-		if s.Scope == "" && gw == nil && family == netlink.FAMILY_V4 { scope = netlink.SCOPE_LINK }
+		if s.Scope == "" && gw == nil && family == netlink.FAMILY_V4 {
+			scope = netlink.SCOPE_LINK
+		}
 	case "link":
-		if gw != nil { return r, fmt.Errorf("link scope cannot have gateway") }
+		if gw != nil {
+			return r, fmt.Errorf("link scope cannot have gateway")
+		}
 		// IPv6 kernel routes are reported with universe scope.
-		if family == netlink.FAMILY_V4 { scope = netlink.SCOPE_LINK }
+		if family == netlink.FAMILY_V4 {
+			scope = netlink.SCOPE_LINK
+		}
 	default:
 		return r, fmt.Errorf("unknown scope %q", s.Scope)
 	}
 	metric := s.Metric
-	if family == netlink.FAMILY_V6 && metric == 0 { metric = 1024 }
+	if family == netlink.FAMILY_V6 && metric == 0 {
+		metric = 1024
+	}
 	return netlink.Route{Dst: dst, Family: family, Table: s.Table, Gw: gw, Src: src,
 		Priority: metric, Scope: scope, Type: unix.RTN_UNICAST, Protocol: policyRouteProtocol}, nil
 }
@@ -144,63 +186,82 @@ func (s policyRule) netlinkRule() (*netlink.Rule, error) {
 	}
 	r := netlink.NewRule()
 	switch s.Family {
-	case 4: r.Family = netlink.FAMILY_V4
-	case 6: r.Family = netlink.FAMILY_V6
-	default: return nil, fmt.Errorf("family must be 4 or 6")
+	case 4:
+		r.Family = netlink.FAMILY_V4
+	case 6:
+		r.Family = netlink.FAMILY_V6
+	default:
+		return nil, fmt.Errorf("family must be 4 or 6")
 	}
 	r.Priority, r.Table, r.IifName, r.OifName = s.Priority, s.Table, s.IIF, s.OIF
 	r.Protocol = uint8(policyRouteProtocol)
 	r.Type = unix.RTN_UNICAST
 	var err error
 	r.Src, err = policyCIDR(s.Source, r.Family)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	r.Dst, err = policyCIDR(s.Destination, r.Family)
-	if err != nil { return nil, err }
-	if s.Mask != nil && s.Mark == nil { return nil, fmt.Errorf("mask requires mark") }
+	if err != nil {
+		return nil, err
+	}
+	if s.Mask != nil && s.Mark == nil {
+		return nil, fmt.Errorf("mask requires mark")
+	}
 	if s.Mark != nil {
 		r.Mark = *s.Mark
 		mask := ^uint32(0)
-		if s.Mask != nil { mask = *s.Mask }
-		if r.Mark & ^mask != 0 { return nil, fmt.Errorf("mark contains bits outside mask") }
+		if s.Mask != nil {
+			mask = *s.Mask
+		}
+		if r.Mark & ^mask != 0 {
+			return nil, fmt.Errorf("mark contains bits outside mask")
+		}
 		r.Mask = &mask
 	}
 	return r, nil
 }
 
 type policyOps struct {
-	linkIndex func(string) (int, error)
-	routes func(int, int) ([]netlink.Route, error)
-	addRoute func(*netlink.Route) error
+	linkIndex    func(string) (int, error)
+	routes       func(int, int) ([]netlink.Route, error)
+	addRoute     func(*netlink.Route) error
 	replaceRoute func(*netlink.Route) error
-	rules func(int) ([]netlink.Rule, error)
-	addRule func(*netlink.Rule) error
-	deleteRule func(*netlink.Rule) error
-	deleteRoute func(*netlink.Route) error
+	rules        func(int) ([]netlink.Rule, error)
+	addRule      func(*netlink.Rule) error
+	deleteRule   func(*netlink.Rule) error
+	deleteRoute  func(*netlink.Route) error
 }
 
 func linuxPolicyOps() policyOps {
 	return policyOps{
 		linkIndex: func(name string) (int, error) {
 			l, err := netlink.LinkByName(name)
-			if err != nil { return 0, err }
+			if err != nil {
+				return 0, err
+			}
 			return l.Attrs().Index, nil
 		},
 		routes: func(family, table int) ([]netlink.Route, error) {
 			return netlink.RouteListFiltered(family, &netlink.Route{Table: table}, netlink.RT_FILTER_TABLE)
 		},
-		addRoute: netlink.RouteAdd,
+		addRoute:     netlink.RouteAdd,
 		replaceRoute: netlink.RouteReplace,
-		rules: netlink.RuleList,
-		addRule: netlink.RuleAdd,
-		deleteRule: netlink.RuleDel,
-		deleteRoute: netlink.RouteDel,
+		rules:        netlink.RuleList,
+		addRule:      netlink.RuleAdd,
+		deleteRule:   netlink.RuleDel,
+		deleteRoute:  netlink.RouteDel,
 	}
 }
 
 func policyPrefixKey(n *net.IPNet) string {
-	if n == nil { return "default" }
+	if n == nil {
+		return "default"
+	}
 	ones, _ := n.Mask.Size()
-	if ones == 0 { return "default" }
+	if ones == 0 {
+		return "default"
+	}
 	return n.String()
 }
 
@@ -216,8 +277,12 @@ func policyRouteEqual(a, b netlink.Route) bool {
 }
 
 func policyMask(r netlink.Rule) uint32 {
-	if r.Mask != nil { return *r.Mask }
-	if r.Mark != 0 { return ^uint32(0) }
+	if r.Mask != nil {
+		return *r.Mask
+	}
+	if r.Mark != 0 {
+		return ^uint32(0)
+	}
 	return 0
 }
 
@@ -234,34 +299,34 @@ func policyRuleEqual(a, b netlink.Rule) bool {
 }
 
 type policyMetrics struct {
-	routesConfigured, routesActive int
-	rulesConfigured, rulesActive int
+	routesConfigured, routesActive        int
+	rulesConfigured, rulesActive          int
 	routesRestored, rulesRestored, errors uint64
 }
 
 type policyManager struct {
-	cfg policyConfig
-	ops policyOps
-	lastError string
-	metricsMu sync.RWMutex
-	metrics policyMetrics
-	bgpReady []RouteIntent
-	syncBGP func() error
+	cfg           policyConfig
+	ops           policyOps
+	lastError     string
+	metricsMu     sync.RWMutex
+	metrics       policyMetrics
+	bgpReady      []RouteIntent
+	syncBGP       func() error
 	refreshConfig func() (policyConfig, error, error) // config, cleanup error, read error
-	configMu *sync.Mutex
-	wake chan struct{}
-	status map[string]string
-	routeReady map[int]bool
-	ruleReady map[int]bool
+	configMu      *sync.Mutex
+	wake          chan struct{}
+	status        map[string]string
+	routeReady    map[int]bool
+	ruleReady     map[int]bool
 }
 
 func newPolicyManager(cfg policyConfig, ops policyOps) *policyManager {
 	return &policyManager{
 		cfg: cfg, ops: ops,
-		wake: make(chan struct{}, 1),
-		metrics: policyMetrics{routesConfigured: len(cfg.Routes), rulesConfigured: len(cfg.Rules)},
+		wake:       make(chan struct{}, 1),
+		metrics:    policyMetrics{routesConfigured: len(cfg.Routes), rulesConfigured: len(cfg.Rules)},
 		routeReady: make(map[int]bool),
-		ruleReady: make(map[int]bool),
+		ruleReady:  make(map[int]bool),
 	}
 }
 
@@ -282,53 +347,93 @@ func (m *policyManager) statuses() map[string]string {
 	m.metricsMu.RLock()
 	defer m.metricsMu.RUnlock()
 	result := make(map[string]string, len(m.status))
-	for k, v := range m.status { result[k] = v }
+	for k, v := range m.status {
+		result[k] = v
+	}
 	return result
 }
 
 func (m *policyManager) ensureRoute(spec policyStaticRoute) (bool, error) {
+	return ensurePolicyRoute(spec, m.ops, nil)
+}
+func ensurePolicyRoute(spec policyStaticRoute, ops policyOps, snapshot *policyPassSnapshot) (bool, error) {
 	want, err := spec.netlinkRoute()
-	if err != nil { return false, err }
-	want.LinkIndex, err = m.ops.linkIndex(spec.Device)
-	if err != nil { return false, err }
-	routes, err := m.ops.routes(want.Family, want.Table)
-	if err != nil { return false, err }
+	if err != nil {
+		return false, err
+	}
+	if snapshot != nil {
+		want.LinkIndex, err = snapshot.link(spec.Device)
+	} else {
+		want.LinkIndex, err = ops.linkIndex(spec.Device)
+	}
+	if err != nil {
+		return false, err
+	}
+	var routes []netlink.Route
+	if snapshot != nil {
+		routes, err = snapshot.routes(want)
+	} else {
+		routes, err = ops.routes(want.Family, want.Table)
+	}
+	if err != nil {
+		return false, err
+	}
 	for _, got := range routes {
-		if !policyRouteKeyEqual(got, want) { continue }
+		if !policyRouteKeyEqual(got, want) {
+			continue
+		}
 		if policyRouteEqual(got, want) {
-			if got.Protocol == policyRouteProtocol { return false, nil }
+			if got.Protocol == policyRouteProtocol {
+				return false, nil
+			}
 			// Adopt legacy ip-route entries (protocol boot/static) only if all
 			// managed attributes already match. Do not claim DHCP/kernel routes.
 			if got.Protocol != unix.RTPROT_BOOT && got.Protocol != unix.RTPROT_STATIC {
 				return false, fmt.Errorf("matching route is owned by protocol %d", got.Protocol)
 			}
-			return true, m.ops.replaceRoute(&want)
+			return true, ops.replaceRoute(&want)
 		}
 		if got.Protocol != policyRouteProtocol {
 			return false, fmt.Errorf("conflicting foreign route %s", got.String())
 		}
-		return true, m.ops.replaceRoute(&want)
+		return true, ops.replaceRoute(&want)
 	}
 	// Exclusive creation avoids replacing a foreign route which appeared
 	// after the dump. A subsequent reconciliation checks EEXIST.
-	return true, m.ops.addRoute(&want)
+	return true, ops.addRoute(&want)
 }
 
 func (m *policyManager) ensureRule(spec policyRule) (bool, error) {
+	return ensurePolicyRule(spec, m.ops, nil)
+}
+func ensurePolicyRule(spec policyRule, ops policyOps, snapshot *policyPassSnapshot) (bool, error) {
 	want, err := spec.netlinkRule()
-	if err != nil { return false, err }
-	rules, err := m.ops.rules(want.Family)
-	if err != nil { return false, err }
+	if err != nil {
+		return false, err
+	}
+	var rules []netlink.Rule
+	if snapshot != nil {
+		rules, err = snapshot.rules(*want)
+	} else {
+		rules, err = ops.rules(want.Family)
+	}
+	if err != nil {
+		return false, err
+	}
 	found := false
 	for _, got := range rules {
-		if got.Priority != want.Priority { continue }
+		if got.Priority != want.Priority {
+			continue
+		}
 		if !policyRuleEqual(got, *want) {
 			return false, fmt.Errorf("conflicting rule at priority %d", want.Priority)
 		}
 		found = true
 	}
-	if found { return false, nil }
-	return true, m.ops.addRule(want)
+	if found {
+		return false, nil
+	}
+	return true, ops.addRule(want)
 }
 
 // Install direct routes before gateway routes, then policy rules. A missing
@@ -340,10 +445,13 @@ func (m *policyManager) reconcileOnce() error {
 	stats.routesActive, stats.rulesActive = 0, 0
 	status := make(map[string]string)
 	var bgpReady []RouteIntent
+	snapshot := newPolicyPassSnapshot(m.ops)
 	for _, gateway := range []bool{false, true} {
 		for i, spec := range m.cfg.Routes {
-			if (spec.Gateway != "") != gateway { continue }
-			changed, err := m.ensureRoute(spec)
+			if (spec.Gateway != "") != gateway {
+				continue
+			}
+			changed, err := ensurePolicyRoute(spec, m.ops, snapshot)
 			if err != nil {
 				stats.errors++
 				status[policySpecKey(spec)] = err.Error()
@@ -360,14 +468,16 @@ func (m *policyManager) reconcileOnce() error {
 				}
 			}
 			if changed {
-				if m.routeReady[i] { stats.routesRestored++ }
+				if m.routeReady[i] {
+					stats.routesRestored++
+				}
 				log.Printf("POLICY_ROUTE_ENSURED dst=%s table=%d", spec.Destination, spec.Table)
 			}
 			m.routeReady[i] = true
 		}
 	}
 	for i, spec := range m.cfg.Rules {
-		changed, err := m.ensureRule(spec)
+		changed, err := ensurePolicyRule(spec, m.ops, snapshot)
 		if err != nil {
 			stats.errors++
 			status[policySpecKey(spec)] = err.Error()
@@ -377,7 +487,9 @@ func (m *policyManager) reconcileOnce() error {
 		status[policySpecKey(spec)] = ""
 		stats.rulesActive++
 		if changed {
-			if m.ruleReady[i] { stats.rulesRestored++ }
+			if m.ruleReady[i] {
+				stats.rulesRestored++
+			}
 			log.Printf("POLICY_RULE_ENSURED family=%d priority=%d table=%d", spec.Family, spec.Priority, spec.Table)
 		}
 		m.ruleReady[i] = true
@@ -415,16 +527,24 @@ func (m *policyManager) reconcile() {
 		err = errors.Join(err, m.syncBGP())
 	}
 	message := ""
-	if err != nil { message = err.Error() }
+	if err != nil {
+		message = err.Error()
+	}
 	if message != m.lastError {
-		if err != nil { log.Printf("POLICY_PENDING %s", strings.ReplaceAll(message, "\n", "; "))
-		} else { log.Printf("POLICY_READY") }
+		if err != nil {
+			log.Printf("POLICY_PENDING %s", strings.ReplaceAll(message, "\n", "; "))
+		} else {
+			log.Printf("POLICY_READY")
+		}
 		m.lastError = message
 	}
 }
 
 func policyWake(ch chan<- struct{}) {
-	select { case ch <- struct{}{}: default: }
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
 }
 
 // A single multicast socket observes route, rule, link and address changes.
@@ -437,12 +557,23 @@ func watchPolicyEvents(ctx context.Context, wake chan<- struct{}) {
 			unix.RTNLGRP_IPV4_RULE, unix.RTNLGRP_IPV6_RULE)
 		if err == nil {
 			done := make(chan struct{})
-			go func() { select { case <-ctx.Done(): sock.Close(); case <-done: } }()
+			go func() {
+				select {
+				case <-ctx.Done():
+					sock.Close()
+				case <-done:
+				}
+			}()
 			policyWake(wake)
 			for ctx.Err() == nil {
 				msgs, from, receiveErr := sock.Receive()
-				if receiveErr != nil { err = receiveErr; break }
-				if from == nil || from.Pid != 0 { continue }
+				if receiveErr != nil {
+					err = receiveErr
+					break
+				}
+				if from == nil || from.Pid != 0 {
+					continue
+				}
 				for _, msg := range msgs {
 					switch msg.Header.Type {
 					case unix.RTM_DELROUTE, unix.RTM_NEWROUTE, unix.RTM_DELRULE, unix.RTM_NEWRULE,
@@ -454,28 +585,39 @@ func watchPolicyEvents(ctx context.Context, wake chan<- struct{}) {
 			close(done)
 			sock.Close()
 		}
-		if ctx.Err() != nil { return }
+		if ctx.Err() != nil {
+			return
+		}
 		log.Printf("POLICY_NETLINK_RETRY: %v", err)
 		policyWake(wake)
-		select { case <-ctx.Done(): return; case <-time.After(5*time.Second): }
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+		}
 	}
 }
 
 func (m *policyManager) run(ctx context.Context) {
-	if m.refreshConfig == nil && len(m.cfg.Routes) == 0 && len(m.cfg.Rules) == 0 { return }
+	if m.refreshConfig == nil && len(m.cfg.Routes) == 0 && len(m.cfg.Rules) == 0 {
+		return
+	}
 	wake := m.wake
 	go watchPolicyEvents(ctx, wake)
 	// Coalesce storms; at most one reconciliation per two seconds.
-	tick := time.NewTicker(2*time.Second)
+	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
 	safety := time.NewTicker(time.Minute)
 	defer safety.Stop()
 	dirty := true
 	for {
 		select {
-		case <-ctx.Done(): return
-		case <-wake: dirty = true
-		case <-safety.C: dirty = true
+		case <-ctx.Done():
+			return
+		case <-wake:
+			dirty = true
+		case <-safety.C:
+			dirty = true
 		case <-tick.C:
 			if dirty || m.lastError != "" {
 				dirty = false

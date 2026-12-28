@@ -102,8 +102,8 @@ func TestIPSetRetryAndDNSAnswer(t *testing.T) {
 		return nil
 	}
 	var addedName string
-	var addedTTL uint32
-	manager.add = func(name string,entry *netlink.IPSetEntry)error { addedName=name; addedTTL=*entry.Timeout; return nil }
+	var addedTTL *uint32
+	manager.add = func(name string,entry *netlink.IPSetEntry)error { addedName=name; addedTTL=entry.Timeout; return nil }
 	cfg := &Config{DefaultIPSet:"zapret",RouteIPv4:true,RouteIPv6:true,SpecialDomains:map[string]struct{}{"youtube.com":{}},DomainPolicies:map[string]DomainPolicy{"youtube.com":{Type:domainIPSet}}}
 	manager.reconcile(cfg)
 	if len(sets)!=0 { t.Fatal("created set while netfilter unavailable") }
@@ -113,7 +113,7 @@ func TestIPSetRetryAndDNSAnswer(t *testing.T) {
 	app:= &App{cfg:cfg,ipsetMgr:manager}
 	answer:= []dns.RR{&dns.A{Hdr:dns.RR_Header{Name:"youtube.com.",Rrtype:dns.TypeA,Ttl:37},A:net.ParseIP("192.0.2.1")}}
 	if err:= app.applyIPSetAnswer("youtube.com",dns.TypeA,answer,cfg); err!=nil { t.Fatal(err) }
-	if addedName!="zapret" || addedTTL!=37 { t.Fatalf("add to %s ttl %d",addedName,addedTTL) }
+	if addedName!="zapret" || addedTTL!=nil { t.Fatalf("add to %s timeout %v",addedName,addedTTL) }
 	if ips:=app.routeIPsFromAnswers("youtube.com",dns.TypeA,answer,cfg); len(ips)!=0 { t.Fatalf("ipset domain unexpectedly routed: %v",ips) }
 }
 

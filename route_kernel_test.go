@@ -30,6 +30,7 @@ func newTestKernelBackend() *KernelRouteBackend {
 func TestKernelBackendPrefixCoverage(t *testing.T) {
 	backend := newTestKernelBackend()
 	backend.snapshot = []netip.Prefix{netip.MustParsePrefix("10.0.0.0/25")}
+	backend.snapshotIndex = indexPrefixes(backend.snapshot)
 
 	if backend.coversPrefix(netip.MustParsePrefix("10.0.0.0/24")) {
 		t.Fatal("10.0.0.0/25 must not cover requested 10.0.0.0/24")
@@ -45,6 +46,7 @@ func TestKernelBackendCoversAddressIPv4AndIPv6(t *testing.T) {
 		netip.MustParsePrefix("192.0.2.0/24"),
 		netip.MustParsePrefix("2001:db8::/32"),
 	}
+	backend.snapshotIndex = indexPrefixes(backend.snapshot)
 
 	if !backend.CoversAddress(netip.MustParseAddr("192.0.2.10")) {
 		t.Fatal("IPv4 address should be covered")
@@ -60,6 +62,7 @@ func TestKernelBackendCoversAddressIPv4AndIPv6(t *testing.T) {
 func TestKernelBackendEnsureSkipsCoveredPrefix(t *testing.T) {
 	backend := newTestKernelBackend()
 	backend.snapshot = []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}
+	backend.snapshotIndex = indexPrefixes(backend.snapshot)
 	replaces := 0
 	backend.ops = kernelRouteOperations{
 		listRoutes: func(int) ([]netlink.Route, error) {
@@ -166,6 +169,7 @@ func TestKernelBackendReloadUsesConfiguredTable(t *testing.T) {
 func TestKernelBackendEnsureExactInstallsPrefixDespiteBroaderCoverage(t *testing.T) {
 	backend := newTestKernelBackend()
 	backend.snapshot = []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}
+	backend.snapshotIndex = indexPrefixes(backend.snapshot)
 	var replaced netip.Prefix
 	backend.ops = kernelRouteOperations{
 		listRoutes: func(int) ([]netlink.Route, error) {
@@ -202,6 +206,7 @@ func TestKernelBackendSnapshotRoutesReturnsExactTablePrefixes(t *testing.T) {
 		netip.MustParsePrefix("192.0.2.0/24"),
 		netip.MustParsePrefix("2001:db8::/32"),
 	}
+	backend.snapshotIndex = indexPrefixes(backend.snapshot)
 
 	routes := backend.SnapshotRoutes()
 	if len(routes) != 2 {
