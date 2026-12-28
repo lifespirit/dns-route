@@ -39,6 +39,7 @@ dns-route -db /var/lib/dns-route/config.db -http 127.0.0.1:8080
 | `lookup_cidr` | `true` | Искать покрывающий префикс для маршрутов через DNS TXT Team Cymru. Имя оставлено для совместимости. |
 | `ipset_lookup_cidr` | `false` | Искать покрывающий префикс Team Cymru для IPSet. При выключенной настройке записывать /32 и /128. |
 | `reply_before_route` | `false` | Отвечать сразу и ставить маршрут асинхронно вместо ожидания установки. |
+| `doh_listen` | пусто | Необязательный HTTP-listener DoH (явный IP:порт, например `127.0.0.1:8053`). Пустое значение отключает его. |
 | `listener_freebind` | `false` | Использовать Linux `IP_FREEBIND`/`IPV6_FREEBIND` для ещё не существующих адресов listener'а. |
 | `bgp_local_asn` | пусто | Локальный ASN, обязателен для BGP-режимов. |
 | `bgp_router_id` | пусто | Ненулевой IPv4 router ID, обязателен для BGP. |
@@ -103,6 +104,43 @@ CREATE TABLE listen_addrs (
 - при `listener_freebind=1` демон просит Linux разрешить bind до появления адреса.
 
 Изменение списка приводит к reconcile активных и pending listener'ов без рестарта процесса.
+
+## DNS-over-HTTPS (DoH)
+
+Входящий DoH-сервер независим от HTTP-панели и настроек исходящих DoH-upstream. Включите его в **Settings → DNS → DoH listen address**, указав, например, `127.0.0.1:8053`. Пустое значение отключает listener. Настройка хранится в SQLite как `doh_listen` и применяется без перезапуска. Для listener работают общие повторные попытки bind, freebind, состояние и метрики.
+
+Отдельный сокет обслуживает только `/dns-query` по RFC 8484: GET с параметром `dns` в base64url без padding или POST с `Content-Type: application/dns-message`. DNS-ответ возвращается с `application/dns-message` и HTTP 200, включая NXDOMAIN и SERVFAIL. JSON API не предоставляется. DoH использует общие локальные записи, зоны пересылки, DNS-кэш, лимиты запросов и правила special domains (route/IPSet/BGP); ответ не обрезается по UDP-лимитам. Заголовок `Cache-Control: no-store` запрещает HTTP-кэширование, чтобы каждый запрос проходил через правила маршрутизации.
+
+TLS завершается на Nginx, который может принимать HTTP/2 или HTTP/3 от клиентов; между Nginx и dns-route используется обычный HTTP/1.1. Не публикуйте HTTP-панель как DoH endpoint.
+
+```nginx
+# В контексте http {}
+upstream dns_route_doh {
+    server 127.0.0.1:8053;
+    keepalive 32;
+}
+
+# Внутри HTTPS server {} с существующими настройками TLS:
+location = /dns-query {
+    proxy_pass http://dns_route_doh;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_cache off;
+    client_max_body_size 64k;
+    proxy_read_timeout 35s;
+    access_log off;
+    # При необходимости ограничьте доступ доверенными сетями/клиентами.
+}
+```
+
+URL для клиента: `https://dns.example.com/dns-query`. Проверка через BIND dig с поддержкой DoH:
+
+```bash
+dig @dns.example.com +https=/dns-query example.org A
+dig @dns.example.com +https-get=/dns-query example.org AAAA
+```
+
+**Безопасность:** DoH-listener не содержит собственной аутентификации или TLS. Если Nginx находится на том же сервере, используйте loopback. Ограничьте доступ на Nginx/firewall, а при необходимости добавьте rate limit. При открытии всем желающим станет доступен рекурсивный DNS, настроенные локальные записи и возможность срабатывания правил маршрутизации. HTTP-кэш и access log в примере отключены, внутренний DNS-кэш остаётся рабочим.
 
 ## Основные upstream
 

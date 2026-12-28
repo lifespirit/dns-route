@@ -52,6 +52,7 @@
       </section>
       <section class="card section-gap" aria-labelledby="dns-settings-heading">
         <h2 id="dns-settings-heading">DNS</h2>
+        <div class="field-row"><label for="doh-listen" class="form-label">DoH listen address</label><div class="field-control"><input class="form-control" id="doh-listen" type="text" name="doh_listen" value="{{.Config.DoHListen}}" placeholder="127.0.0.1:8053"><div class="form-text">Empty = disabled. Serves HTTP GET/POST at /dns-query on a separate socket; terminate TLS in Nginx. Use loopback when the proxy runs locally.</div></div></div>
         <div class="field-row"><label for="local-record-ttl" class="form-label">Default local record TTL</label><div class="field-control"><input class="form-control" id="local-record-ttl" type="number" min="0" name="local_record_ttl" value="{{.Config.DefaultTTL}}"></div></div>
         <div class="field-row"><label for="listener-freebind" class="form-label">Listener freebind</label><div class="field-control form-check"><input type="hidden" name="listener_freebind" value="0"><input class="form-check-input" id="listener-freebind" type="checkbox" name="listener_freebind" value="1" {{if .Config.ListenerFreeBind}}checked{{end}}><label class="form-check-label" for="listener-freebind">Bind addresses before they exist</label><div class="form-text">Uses Linux IP_FREEBIND/IPV6_FREEBIND. When disabled, unavailable addresses remain pending and are retried every 3 seconds.</div></div></div>
       </section>

@@ -163,6 +163,7 @@ type Config struct {
 	compiledRouteTables          []int
 	compiledIPSetBases           []string
 	ListenAddrs                  []string
+	DoHListen                    string
 	ListenerFreeBind             bool
 	Upstreams                    []string
 	UpstreamProto                map[string]string
@@ -203,7 +204,7 @@ type listenerSpec struct {
 func (s listenerSpec) Key() string { return s.Net + "|" + s.Addr }
 
 type managedListener struct {
-	Server    *dns.Server
+	Server    listenerServer
 	Spec      listenerSpec
 	FreeBind  bool
 	StartedAt time.Time
@@ -722,7 +723,7 @@ func main() {
 	if err := app.startProfiling(p.pprof); err != nil {
 		log.Fatalf("pprof: %v", err)
 	}
-	app.reconcileListeners(cfg)
+	app.reconcileListeners()
 	app.startListenerRetry()
 	<-appCtx.Done()
 }
@@ -1506,8 +1507,8 @@ func effectiveRouteTable(table int) int {
 
 func logConfig(prefix string, cfg *Config) {
 	log.Printf(
-		"%s: LISTEN=%v LISTENER_FREEBIND=%t UPSTREAMS=%v FORWARD_ZONES=%d FORWARD_ZONE_UPSTREAMS=%d WG_INTERFACE=%s WG_GATEWAY_V4=%s WG_GATEWAY_V6=%s ROUTE_MODE=%s ROUTE_TABLE_CONFIGURED=%d ROUTE_TABLE_EFFECTIVE=%d ROUTE_IPV4=%t ROUTE_IPV6=%t BGP_LOCAL_ASN=%d BGP_ROUTER_ID=%s BGP_PEER=%s BGP_PEER_ASN=%d BGP_REQUIRE_ESTABLISHED=%t LOOKUP_CYMRU_PREFIX=%t REPLY_BEFORE_ROUTE=%t SPECIAL_DOMAINS=%d SPECIAL_DOMAIN_SOURCES=%d DNS_RECORD_SOURCES=%d LOCAL_A=%d LOCAL_AAAA=%d",
-		prefix, cfg.ListenAddrs, cfg.ListenerFreeBind, cfg.Upstreams, len(cfg.ForwardZones), forwardZoneUpstreamCount(cfg), cfg.WGInterface, cfg.WGGatewayV4, cfg.WGGatewayV6, cfg.RouteMode, cfg.RouteTable, effectiveRouteTable(cfg.RouteTable),
+		"%s: LISTEN=%v DOH_LISTEN=%q LISTENER_FREEBIND=%t UPSTREAMS=%v FORWARD_ZONES=%d FORWARD_ZONE_UPSTREAMS=%d WG_INTERFACE=%s WG_GATEWAY_V4=%s WG_GATEWAY_V6=%s ROUTE_MODE=%s ROUTE_TABLE_CONFIGURED=%d ROUTE_TABLE_EFFECTIVE=%d ROUTE_IPV4=%t ROUTE_IPV6=%t BGP_LOCAL_ASN=%d BGP_ROUTER_ID=%s BGP_PEER=%s BGP_PEER_ASN=%d BGP_REQUIRE_ESTABLISHED=%t LOOKUP_CYMRU_PREFIX=%t REPLY_BEFORE_ROUTE=%t SPECIAL_DOMAINS=%d SPECIAL_DOMAIN_SOURCES=%d DNS_RECORD_SOURCES=%d LOCAL_A=%d LOCAL_AAAA=%d",
+		prefix, cfg.ListenAddrs, cfg.DoHListen, cfg.ListenerFreeBind, cfg.Upstreams, len(cfg.ForwardZones), forwardZoneUpstreamCount(cfg), cfg.WGInterface, cfg.WGGatewayV4, cfg.WGGatewayV6, cfg.RouteMode, cfg.RouteTable, effectiveRouteTable(cfg.RouteTable),
 		cfg.RouteIPv4, cfg.RouteIPv6, cfg.BGP.LocalASN, cfg.BGP.RouterID, cfg.BGP.PeerAddress, cfg.BGP.PeerASN, cfg.BGP.RequireEstablished, cfg.LookupCIDR, cfg.ReplyBeforeRoute, len(cfg.SpecialDomains), len(cfg.SpecialDomainSources), len(cfg.DNSRecordSources), len(cfg.LocalA), len(cfg.LocalAAAA),
 	)
 }
@@ -1667,6 +1668,10 @@ func loadConfigFromQueryer(ctx context.Context, db sqlQueryer, dnsSnapshots []DN
 		},
 	}
 	settings, err := readSettingsFrom(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	cfg.DoHListen, err = parseDoHListen(settings["doh_listen"])
 	if err != nil {
 		return nil, err
 	}
@@ -2452,7 +2457,7 @@ func (a *App) activateReloadedConfig(ctx context.Context, oldCfg, cfg *Config) e
 	}
 	a.routeConfigMu.Unlock()
 	a.syncUpstreamCircuits(cfg)
-	a.reconcileListeners(cfg)
+	a.reconcileListeners()
 	logConfig("CONFIG reloaded", cfg)
 	return nil
 }
@@ -2566,20 +2571,24 @@ func (a *App) startListenerRetry() {
 			case <-a.context().Done():
 				return
 			case <-ticker.C:
-				a.reconcileListeners(a.getConfig())
+				a.reconcileListeners()
 			}
 		}
 	}()
 }
 
-func (a *App) reconcileListeners(cfg *Config) {
+func (a *App) reconcileListeners() {
+	a.listenerReconcileMu.Lock()
+	defer a.listenerReconcileMu.Unlock()
+	cfg := a.getConfig()
 	if cfg == nil || a.context().Err() != nil {
 		return
 	}
-	a.listenerReconcileMu.Lock()
-	defer a.listenerReconcileMu.Unlock()
 
 	desiredSpecs := buildListenerSpecs(cfg.ListenAddrs)
+	if cfg.DoHListen != "" {
+		desiredSpecs = append(desiredSpecs, listenerSpec{Net: "doh", Addr: cfg.DoHListen})
+	}
 	desired := make(map[string]listenerSpec, len(desiredSpecs))
 	for _, spec := range desiredSpecs {
 		desired[spec.Key()] = spec
@@ -2717,10 +2726,12 @@ func listenerListenConfig(freeBind bool) net.ListenConfig {
 	return lc
 }
 
-func (a *App) newServer(spec listenerSpec, freeBind bool) (*dns.Server, error) {
+func (a *App) newServer(spec listenerSpec, freeBind bool) (listenerServer, error) {
 	handler := dns.HandlerFunc(a.handleDNS)
 	lc := listenerListenConfig(freeBind)
 	switch spec.Net {
+	case "doh":
+		return a.newDoHServer(spec.Addr, freeBind)
 	case "udp":
 		pc, err := lc.ListenPacket(a.context(), "udp", spec.Addr)
 		if err != nil {
@@ -2901,6 +2912,7 @@ func (a *App) Close(ctx context.Context) error {
 		}
 	}
 
+	a.listenerReconcileMu.Lock()
 	a.srvMu.Lock()
 	listeners := make([]*managedListener, 0, len(a.servers))
 	for _, active := range a.servers {
@@ -2914,6 +2926,8 @@ func (a *App) Close(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("shutdown DNS listener %s: %w", active.Spec.Key(), err))
 		}
 	}
+
+	a.listenerReconcileMu.Unlock()
 
 	if a.routeEvents != nil {
 		a.routeEvents.wg.Wait()
@@ -3236,6 +3250,16 @@ func (a *App) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 		"ipset_lookup_cidr":       boolSetting(formBoolean(r, "ipset_lookup_cidr")),
 		"reply_before_route":      boolSetting(formBoolean(r, "reply_before_route")),
 		"listener_freebind":       boolSetting(formBoolean(r, "listener_freebind")),
+	}
+	// Older settings forms omit this key; do not disable an existing
+	// endpoint unless the operator explicitly clears the field.
+	if _, exists := r.PostForm["doh_listen"]; exists {
+		address, err := parseDoHListen(r.PostForm.Get("doh_listen"))
+		if err != nil {
+			renderError(w, http.StatusBadRequest, err)
+			return
+		}
+		settings["doh_listen"] = address
 	}
 	if _, exists := r.PostForm["default_route_table"]; !exists {
 		settings["default_route_table"] = strings.TrimSpace(r.FormValue("route_table"))

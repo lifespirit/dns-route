@@ -4,6 +4,7 @@
   <h2>Runtime</h2>
   <div class="table-responsive"><table class="table table-sm">
     <tr><td>Listen addresses</td><td>{{.Runtime.ListenAddrs}}</td></tr>
+    <tr><td>DoH listen address</td><td>{{if .Config.DoHListen}}{{.Config.DoHListen}}/dns-query{{else}}<span class="badge disabled">disabled</span>{{end}}</td></tr>
     <tr><td>Default upstreams</td><td>{{.Runtime.DefaultUpstreams}}</td></tr>
     <tr><td>Conditional forward zones</td><td>{{.Runtime.ActiveForwardZones}} active / {{.Runtime.ForwardZones}} configured</td></tr>
     <tr><td>Conditional forward upstreams</td><td>{{.Runtime.ForwardUpstreams}}</td></tr>

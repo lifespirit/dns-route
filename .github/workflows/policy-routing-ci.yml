@@ -1,7 +1,7 @@
 name: Policy routing CI
 on:
   push:
-    branches: ['feature/policy-routing', 'feature/dns-performance']
+    branches: ['feature/policy-routing', 'feature/dns-performance', 'feature/doh']
   pull_request:
     branches: [main]
 permissions:

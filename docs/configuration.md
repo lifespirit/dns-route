@@ -39,6 +39,7 @@ Settings are stored in the `settings(key, value)` table. Boolean values accept `
 | `lookup_cidr` | `true` | Query Team Cymru DNS TXT for a covering route prefix. The name is retained for compatibility. |
 | `ipset_lookup_cidr` | `false` | Query Team Cymru for IPSet prefixes. Disabled stores /32 and /128 hosts. |
 | `reply_before_route` | `false` | Reply immediately and create routes asynchronously instead of waiting for route installation. |
+| `doh_listen` | empty | Optional DoH HTTP listener (explicit IP:port, e.g. `127.0.0.1:8053`). Empty disables it. |
 | `listener_freebind` | `false` | Use Linux `IP_FREEBIND`/`IPV6_FREEBIND` for DNS listener addresses that do not yet exist. |
 | `bgp_local_asn` | empty | Local ASN, required for BGP modes. |
 | `bgp_router_id` | empty | Non-zero IPv4 router ID, required for BGP modes. |
@@ -103,6 +104,43 @@ When an address cannot be bound:
 - with `listener_freebind=1`, the daemon asks Linux to allow binding before the address exists.
 
 Changing listener configuration reconciles active and pending listeners without restarting the process.
+
+## DNS-over-HTTPS (DoH)
+
+The inbound DoH server is independent of the admin HTTP server and of outbound DoH upstreams. Enable it in **Settings → DNS → DoH listen address**, for example `127.0.0.1:8053`; clear the field to disable it. The setting is stored as `doh_listen` in SQLite and applied live. The listener participates in the standard bind retry, freebind, runtime status, and metrics.
+
+The dedicated socket serves only `/dns-query`, supporting RFC 8484 binary DNS messages: GET with the unpadded base64url `dns` parameter, or POST with `Content-Type: application/dns-message`. Both return `application/dns-message` and HTTP 200 for DNS-level results (including NXDOMAIN and SERVFAIL). There is no JSON DNS API. DoH shares local records, forwarding policies, cache, admission limits and special-domain routing/IPSet/BGP logic with UDP/TCP. The HTTP response is not UDP-truncated. It sends `Cache-Control: no-store` so HTTP intermediaries must not bypass DNS routing policy.
+
+Terminate TLS on Nginx, which can accept HTTP/2 or HTTP/3 from clients; the private hop to dns-route uses ordinary HTTP/1.1. Do not proxy the admin listener as a public DoH endpoint.
+
+```nginx
+# http {} context
+upstream dns_route_doh {
+    server 127.0.0.1:8053;
+    keepalive 32;
+}
+
+# Inside the HTTPS server {} with your existing TLS configuration:
+location = /dns-query {
+    proxy_pass http://dns_route_doh;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_cache off;
+    client_max_body_size 64k;
+    proxy_read_timeout 35s;
+    access_log off;
+    # Restrict access to your trusted networks/clients when appropriate.
+}
+```
+
+Use `https://dns.example.com/dns-query` as the client DoH URL. A local test with an RFC 8484-compatible version of BIND dig:
+
+```bash
+dig @dns.example.com +https=/dns-query example.org A
+dig @dns.example.com +https-get=/dns-query example.org AAAA
+```
+
+**Security:** the DoH listener has no built-in authentication or TLS. Bind it to loopback when Nginx is local. Restrict access at Nginx/firewall as appropriate, and rate-limit external clients if needed. Opening it to everyone would expose a recursive DNS service, its configured local records and routing side effects. HTTP cache and access logs are disabled in this example; the daemon's internal DNS cache remains enabled.
 
 ## Default upstreams
 

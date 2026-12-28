@@ -30,6 +30,7 @@ client DNS query
 ## Features
 
 - DNS listeners on multiple IPv4 and IPv6 addresses, over both UDP and TCP.
+- Optional DoH server (RFC 8484 GET/POST) on a dedicated HTTP listener behind a TLS reverse proxy.
 - Pending listener retry for interfaces that appear after daemon startup.
 - Optional Linux `IP_FREEBIND`/`IPV6_FREEBIND` support.
 - Default upstreams and longest-suffix conditional forwarding zones.
@@ -70,6 +71,7 @@ Open `http://127.0.0.1:8080`, then:
 4. Add special domains whose resolved addresses must be routed.
 
 Each configured DNS address creates both a UDP and a TCP listener.
+To serve DoH, set **Settings → DNS → DoH listen address** to `127.0.0.1:8053` and [configure Nginx](docs/configuration.md#dns-over-https-doh).
 
 > [!WARNING]
 > The admin HTTP interface currently has no built-in authentication or TLS. Keep it on loopback or place it behind a trusted authenticated reverse proxy and firewall.
